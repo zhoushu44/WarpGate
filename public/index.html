@@ -801,8 +801,8 @@
             <div class="stat-label">可用</div>
             <div class="stat-value available" id="statAvailable">0</div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">使用中</div>
+          <div class="stat-card" title="当前活跃的粘性会话数。同一个 sid 在 sticky_minutes 内复用同一实例；多个 sid 可以共享同一个实例，所以这个数可以大于实例数。它不是「被占用的实例数」。">
+            <div class="stat-label">活跃会话</div>
             <div class="stat-value in-use" id="statInUse">0</div>
           </div>
           <div class="stat-card">
@@ -820,10 +820,6 @@
           <div class="stat-card">
             <div class="stat-label">固定绑定</div>
             <div class="stat-value" style="color:var(--purple)" id="statDedicated">0</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">活跃会话</div>
-            <div class="stat-value" id="statSessions">0</div>
           </div>
         </div>
 
@@ -1663,7 +1659,6 @@
           document.getElementById('statPending').textContent = d.pending || 0;
           document.getElementById('statUniqueIP').textContent = d.unique_ips;
           document.getElementById('statDedicated').textContent = d.dedicated || 0;
-          document.getElementById('statSessions').textContent = d.active_sessions;
         }
       } catch (e) {}
     }
