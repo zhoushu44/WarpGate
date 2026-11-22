@@ -198,15 +198,15 @@ curl -s --proxy "socks5://{{HOST}}:11010" https://api64.ipify.org</div>
       <p>参数（query）：</p>
       <table>
         <tr><th>参数</th><th>说明</th><th>必选</th></tr>
-        <tr><td class="mono">session_id</td><td>粘性会话 ID：相同 ID 重复调用返回同一代理</td><td>否</td></tr>
-        <tr><td class="mono">minutes</td><td>粘性时长（1~1440 分钟，默认 10），别名 sticky_minutes</td><td>否</td></tr>
-        <tr><td class="mono">ip_mode</td><td>出口协议：<code>ip6</code>（默认，独立 IPv6）或 <code>ip4</code>（共享 IPv4 NAT）</td><td>否</td></tr>
+        <tr><td class="mono">session_id</td><td>粘性会话 ID：相同 ID 重复调用返回同一代理。别名 <code>sid</code></td><td>否</td></tr>
+        <tr><td class="mono">time</td><td>粘性时长（分钟，1~1440）。<b>不传则用配置里的 <code>sticky_minutes</code></b>（默认配置值，当前为 3 分钟）。注意参数名是 <code>time</code>，不是 <code>minutes</code>——传错会被静默忽略</td><td>否</td></tr>
       </table>
-      <div class="code"><span class="cmt"># 普通提取（默认 IPv6）</span>
-curl -s "{{API_BASE}}/api/pool/acquire?ip_mode=ip6"
+      <div class="tip"><b>返回的 <code>minutes</code> 字段是「你请求的值」的回显</b>：没传 <code>time</code> 时它是 <code>null</code>，这不代表没有粘性——实际生效时长是配置里的 <code>sticky_minutes</code>。</div>
+      <div class="code"><span class="cmt"># 普通提取（用配置默认粘性时长）</span>
+curl -s "{{API_BASE}}/api/pool/acquire"
 
-<span class="cmt"># IPv4 提取</span>
-curl -s "{{API_BASE}}/api/pool/acquire?ip_mode=ip4"</div>
+<span class="cmt"># 指定粘性 30 分钟（参数名必须是 time）</span>
+curl -s "{{API_BASE}}/api/pool/acquire?session_id=my-task-01&time=30"</div>
 
       <div class="endpoint"><span class="method">GET</span><span class="path">/api/proxies</span><span class="desc">商用批量提取（CliProxy 风格），txt / json 两种格式</span></div>
       <table>
@@ -215,23 +215,18 @@ curl -s "{{API_BASE}}/api/pool/acquire?ip_mode=ip4"</div>
         <tr><td class="mono">type</td><td><code>txt</code>（默认，每行 ip:port）/ <code>json</code>（含账密与出口 IP）</td><td>否</td></tr>
         <tr><td class="mono">format</td><td>txt 行分隔符：<code>n</code>（默认 \n）/ <code>rn</code>（\r\n，方便 Windows）</td><td>否</td></tr>
         <tr><td class="mono">sid</td><td>粘性会话 ID：相同 sid 总是拿到同一个出口 IP</td><td>否</td></tr>
-        <tr><td class="mono">time</td><td>粘性时长（分钟，1~1440，默认 10）</td><td>否</td></tr>
-        <tr><td class="mono">ip_mode</td><td>出口协议：<code>ip6</code>（默认，独立 IPv6）/ <code>ip4</code>（IPv4 NAT）</td><td>否</td></tr>
+        <tr><td class="mono">time</td><td>粘性时长（分钟，1~1440）。不传则用配置 <code>sticky_minutes</code></td><td>否</td></tr>
+        <tr><td class="mono">ip_mode</td><td><b>只影响去重口径，不改变出口协议</b>：<code>ip4</code> 时按出口地址去重，<code>ip6</code>（默认）不去重。本池每个实例固定一个 IPv6 出口，该参数无法让请求走 IPv4</td><td>否</td></tr>
       </table>
       <div class="code"><span class="cmt"># 提取 5 个（txt，白名单端口）</span>
 curl -s "{{API_BASE}}/api/proxies?num=5&type=txt"
 <span class="cmt"># → {{HOST}}:11010 &#10;# → {{HOST}}:11011 &#10;# → …</span>
 
-<span class="cmt"># 提取 5 个 IPv4 代理（JSON，默认去重）</span>
-curl -s "{{API_BASE}}/api/proxies?num=5&type=json&ip_mode=ip4"
+<span class="cmt"># 提取 5 个（JSON，含账密与出口 IP）</span>
+curl -s "{{API_BASE}}/api/proxies?num=5&type=json"
 
-<span class="cmt"># IPv4 按实例提取，允许重复出口 IP</span>
-curl -s "{{API_BASE}}/api/proxies?num=5&type=json&ip_mode=ip4&unique_ip=0"
-
-<span class="cmt"># 提取 5 个 IPv6 代理（TXT）</span>
-curl -s "{{API_BASE}}/api/proxies?num=5&type=txt&ip_mode=ip6"
-
-<span class="cmt"># JSON 中每项包含 ip_mode 与 ipv4 字段</span></div>
+<span class="cmt"># 按实例提取，允许重复出口地址</span>
+curl -s "{{API_BASE}}/api/proxies?num=5&type=json&ip_mode=ip4"</div>
 
       <h2 id="sticky">📌 粘性会话（固定出口一段时间）</h2>
       <p>带 <code>sid</code> 提取后，同一 sid 在有效期内始终拿到同一出口 IP，适合登录态、需要多次请求保持同 IP 的业务。超时未使用自动释放，也可主动释放。</p>
@@ -344,10 +339,13 @@ curl -s {{API_BASE}}/api/job/3
       <div class="code"><span class="cmt"># 查询（含每个条目的归属地）</span>
 curl -s {{API_BASE}}/api/whitelist
 
-<span class="cmt"># 添加（可带备注）/ 批量添加 / 删除</span>
-curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"add":{"ip":"1.2.3.4","remark":"公司出口"}}'
-curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"add":["1.2.3.5","10.0.0.0/24"]}'
-curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"remove":"1.2.3.4"}'</div>
+<span class="cmt"># 添加 / 删除（add 和 remove 都是「单个字符串」）</span>
+curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"add":"1.2.3.4"}'
+curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"add":"10.0.0.0/24"}'
+curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"remove":"1.2.3.4"}'
+<span class="cmt"># 整表覆盖（一次提交全部条目）</span>
+curl -s -X POST {{API_BASE}}/api/whitelist -H "Content-Type: application/json" -d '{"whitelist":["1.2.3.4","10.0.0.0/24"]}'</div>
+      <div class="warn"><b>注意 <code>add</code> 只接受字符串。</b>传对象 <code>{"add":{"ip":"1.2.3.4"}}</code> 或数组 <code>{"add":["1.2.3.4"]}</code> 会直接 400 反序列化失败（<code>invalid type: map/sequence, expected a string</code>）。要一次加多条请用 <code>whitelist</code> 整体覆盖。</div>
       <div class="tip"><b>本机特权：</b>服务器本机（127.0.0.1/::1）始终放行，即使白名单为空也可调用全部 API。白名单为空时，外部 IP 调用 API 一律返回 <code>401 A0001</code>。</div>
 
       <div class="endpoint"><span class="method">POST</span><span class="path">/api/creds/set</span><span class="desc">修改全局代理账密（用户名/密码），热更新全部实例，出口 IP 不变</span></div>
