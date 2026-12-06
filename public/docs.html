@@ -289,6 +289,21 @@ curl -s {{API_BASE}}/api/job/3
   -H "Content-Type: application/json" -d '{"session_id":"account-001","result":403}'</div>
       <p>自动换 IP 规则：检测次数 ≥ <code>cf_min_check_count</code>（默认 3）且 403 率 ≥ <code>cf_403_threshold</code>（默认 50%）时自动重新注册账号换出口；健康巡检发现实例异常也会自动重建。固定绑定实例豁免所有自动换 IP。</p>
 
+      <div class="endpoint"><span class="method">POST</span><span class="path">/api/pool/dedupe</span><span class="desc">出口地址重复时受控去重（v0.13.32+）：先试便宜的重新握手，仍共享才可选重建</span></div>
+      <table>
+        <tr><th>参数（body）</th><th>说明</th><th>必选</th></tr>
+        <tr><td class="mono">limit</td><td>本次最多动几个实例，默认 5，上限 50</td><td>否</td></tr>
+        <tr><td class="mono">rebuild</td><td>重新握手后地址仍然重复时，是否重建账号（<b>不可逆、消耗注册次数</b>）</td><td>否（默认 false）</td></tr>
+        <tr><td class="mono">dry_run</td><td>只列出候选，不做任何操作</td><td>否</td></tr>
+      </table>
+      <div class="code"><span class="cmt"># 先看候选（不动线上）</span>
+curl -s -X POST {{API_BASE}}/api/pool/dedupe \
+  -H "Content-Type: application/json" -d '{"limit":5,"dry_run":true}'
+<span class="cmt"># → data: { shared_before, shared_after, fixed, outcomes:[{index, before, after, action, unique}] }</span>
+<span class="cmt"># 真去重（只重新握手，不重建账号）</span>
+curl -s -X POST {{API_BASE}}/api/pool/dedupe -H "Content-Type: application/json" -d '{"limit":5}'</div>
+      <div class="tip"><b>为什么会有重复出口：</b>实测过同一组的实例，<b>私钥不同、Cloudflare 分配的 IPv6 也不同</b>，只有「观测到的出口」重合——这是 Cloudflare 把不同账号 NAT 到同一出口，不是本地数据坏了。所以去重是「碰运气换出口」，重建账号也可能落回同一个地址，<code>limit</code> 就是防止这样烧注册次数。固定绑定实例永不被去重。</div>
+
       <div class="endpoint"><span class="method">GET</span><span class="path">/api/pool/status</span><span class="desc">代理池整体状态：总数 / 可用 / 活跃会话 / 不健康 / 固定绑定 + 每实例明细</span></div>
       <div class="code">curl -s {{API_BASE}}/api/pool/status
 <span class="cmt"># → data: { total:20, available:20, in_use:0, unhealthy:0, dedicated:0,
@@ -298,14 +313,15 @@ curl -s {{API_BASE}}/api/job/3
       <p>这些接口用于运维管理，管理台页面已封装，一般接入业务用不到。</p>
       <table>
         <tr><th>接口</th><th>方法</th><th>参数</th><th>说明</th></tr>
-        <tr><td class="mono">/api/containers</td><td>GET</td><td>-</td><td>全部实例状态（port / ip / endpoint / health / pool_status / ip_risk / dedicated）</td></tr>
+        <tr><td class="mono">/api/containers</td><td>GET</td><td>-</td><td>全部实例状态（port / ip / health / pool_status / dedicated；v0.13.32+ 还有 paused / ip_shared / fail_streak / last_probe_age_s / last_restart_age_s）</td></tr>
         <tr><td class="mono">/api/check</td><td>GET</td><td>-</td><td>服务与关键依赖检查（sing-box/wgcf 是否存在、池容量、可用数）</td></tr>
         <tr><td class="mono">/api/stats</td><td>GET</td><td>-</td><td>实例统计汇总（字段说明见下）</td></tr>
         <tr><td class="mono">/api/create</td><td>POST</td><td>{"count":N}</td><td>创建 N 个新实例</td></tr>
         <tr><td class="mono">/api/delete</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td>删除实例（固定绑定需 force=true）</td></tr>
         <tr><td class="mono">/api/rebuild</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td>重建实例（重新注册账号 + 轮换接入点）</td></tr>
-        <tr><td class="mono">/api/start</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td>启动实例</td></tr>
-        <tr><td class="mono">/api/stop</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td>停止实例</td></tr>
+        <tr><td class="mono">/api/pool/dedupe</td><td>POST</td><td>{"limit","rebuild","dry_run"}</td><td>出口地址重复时受控去重（见上节）</td></tr>
+        <tr><td class="mono">/api/start</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td>启动实例，并清除人工停止标记（v0.13.32+）</td></tr>
+        <tr><td class="mono">/api/stop</td><td>POST</td><td>{"name"} 或 {"names":[]}</td><td><b>人工停止</b>：写入 <code>meta.json: paused</code>，调度、巡检、自动补齐都不会再拉起它（v0.13.32+ 之前会被 60 秒后的补齐逻辑悄悄拉回来）</td></tr>
         <tr><td class="mono">/api/job/:id</td><td>GET</td><td>-</td><td>查询创建/重建/换 IP 任务的进度与日志</td></tr>
       </table>
 
@@ -319,8 +335,24 @@ curl -s {{API_BASE}}/api/job/3
         <tr><td class="mono">unhealthy</td><td><b>真正失败</b>的实例（已停止，或连续探测失败被降级）</td><td><b>&gt;0 且持续两轮才是故障</b></td></tr>
         <tr><td class="mono">pending</td><td>运行中但<b>本轮健康巡检还没轮到</b>的实例</td><td><b>不是故障</b>，大规模池子常驻几十个属正常</td></tr>
         <tr><td class="mono">unique_ips</td><td>当前已知的不同出口地址数</td><td>接近 total_instances 说明出口隔离良好</td></tr>
+        <tr><td class="mono">paused</td><td><b>人工停止</b>的实例数（<code>/api/stop</code> 设置 <code>meta.json: paused</code>）</td><td>这些实例既不参与调度，也<b>不会</b>被自动拉起或补齐；只有 <code>/api/start</code> 才恢复</td></tr>
+        <tr><td class="mono">duplicate_ips</td><td>出口地址被多个实例共用的<b>组数</b></td><td>Cloudflare 会把不同账号 NAT 到同一观测出口，不是数据损坏；用 <code>/api/pool/dedupe</code> 受控去重</td></tr>
+        <tr><td class="mono">ip_shared_instances</td><td>涉及上述共享出口的实例数</td><td>想看具体是哪些实例，用 <code>/api/containers</code> 的 <code>ip_shared</code></td></tr>
+        <tr><td class="mono">probe</td><td>健康巡检自身的指标（见下）</td><td>判断「扫描有没有跑完」比 <code>unhealthy</code> 更直接</td></tr>
       </table>
-      <div class="tip"><b>pending 与 unhealthy 的区别很重要。</b>健康巡检每轮只探 <code>health_probe_batch</code> 个实例，184 个实例一轮要十几分钟，所以任何时候都有一批实例在排队等待探测——它们是 <code>pending</code>，不是坏了。早期版本把「还没探测」算成「不健康」，导致控制台在 0 和 10 之间反复跳，实际池子全好。</div>
+
+      <h3><code>probe</code> 子字段（v0.13.31+）</h3>
+      <table>
+        <tr><th>字段</th><th>含义</th><th>怎么判断</th></tr>
+        <tr><td class="mono">sweeps / probes</td><td>累计巡检轮数 / 累计探测次数</td><td>两个数都在涨，说明巡检在跑</td></tr>
+        <tr><td class="mono">failures</td><td>累计失败探测数（已计数的）</td><td>正常在探测数的 1~3%</td></tr>
+        <tr><td class="mono">confirms</td><td>触发二次确认的次数</td><td>明显多于 <code>failures</code> 属正常：多数失败被 204 确认救回</td></tr>
+        <tr><td class="mono">restarts</td><td>因连续失败而重启引擎的次数</td><td>随池子规模和 Cloudflare 抖动增长，稳态约每千实例每小时 25~35 次</td></tr>
+        <tr><td class="mono">last_sweep_ms</td><td>最近一轮探测耗时</td><td><b>接近或超过 <code>health_check_interval</code> 就说明扫不完</b>，要调 <code>health_probe_concurrency</code> 或 <code>health_probe_batch</code></td></tr>
+        <tr><td class="mono">last_sweep_age_s</td><td>距上一轮结束的秒数</td><td>持续大于间隔的 2 倍，说明巡检被卡住</td></tr>
+        <tr><td class="mono">last_sweep_probes</td><td>最近一轮实际探测的实例数</td><td>应等于 <code>health_probe_batch</code>（池子更小时按池子大小）</td></tr>
+      </table>
+      <div class="tip"><b>pending 与 unhealthy 的区别很重要。</b>健康巡检每轮只探 <code>health_probe_batch</code> 个实例（v0.13.31 起按 <code>health_probe_concurrency</code> 并发，1000 实例一轮约 40~60 秒）。任何时候都可能有一批实例在排队等待探测——它们是 <code>pending</code>，不是坏了。早期版本把「还没探测」算成「不健康」，导致控制台在 0 和 10 之间反复跳，实际池子全好。</div>
 
       <h2 id="perf">⚡ 性能边界（重要）</h2>
       <p>本服务的数据面有两条可选路径，能力差别很大，接入前请按业务选：</p>
@@ -436,6 +468,14 @@ curl -s -X POST {{API_BASE}}/api/config \
         <tr><td class="mono">min_available</td><td>5</td><td>可用实例不足时触发补充</td></tr>
         <tr><td class="mono">max_concurrent_create</td><td>3</td><td>创建/重建并发数，降低 Cloudflare 429 风险</td></tr>
         <tr><td class="mono">health_check_interval</td><td>600 秒</td><td>健康巡检间隔；配合自动重建使用</td></tr>
+        <tr><td class="mono">health_probe_batch</td><td>8</td><td>每轮巡检探测多少个实例；与间隔相乘决定覆盖一轮的时间</td></tr>
+        <tr><td class="mono">health_probe_concurrency</td><td>8</td><td>一轮内并行探测的实例数（上限 64）。调大能更快扫完，但每个探测都会在对应实例的隧道里开一条流</td></tr>
+        <tr><td class="mono">health_probe_timeout_seconds</td><td>10</td><td>单次探测超时，秒。与 <code>ip_check_interval</code> 无关；后者是毫秒且用于出口 IP 检测节奏</td></tr>
+        <tr><td class="mono">health_probe_confirm_url</td><td>http://cp.cloudflare.com/generate_204</td><td>失败后的二次确认端点：能返回状态码就说明隧道还在通，避免把「出口访问不到 IP 回显」误判成死口；留空关闭</td></tr>
+        <tr><td class="mono">health_restart_grace_seconds</td><td>60</td><td>重启后这段时间内的探测失败不计数（新隧道还在握手）</td></tr>
+        <tr><td class="mono">health_fail_min_gap_seconds</td><td>240</td><td>同一实例两次「计数失败」的最小间隔；同一轮内的重复失败不叠加</td></tr>
+        <tr><td class="mono">health_max_conns</td><td>3</td><td><code>usque</code> 引擎模式下，单实例到 Cloudflare 的 ESTABLISHED 连接数上限，超过连续两轮就回收引擎；0 关闭</td></tr>
+        <tr><td class="mono">health_max_sockets</td><td>128</td><td>内嵌 h2 数据面的泄漏看门狗：单实例持有的 TCP socket 数（每个客户端连接一个），超过连续两轮才回收；0 关闭</td></tr>
         <tr><td class="mono">auto_rebuild_on_unhealthy</td><td>true</td><td>实例异常时自动重建；最多由 max_rebuild_attempts 控制</td></tr>
         <tr><td class="mono">auto_rotate_on_high_403</td><td>true</td><td>403 统计达到阈值后自动换 IP</td></tr>
         <tr><td class="mono">cf_403_threshold / cf_min_check_count</td><td>50 / 3</td><td>403 比例阈值与最少统计次数</td></tr>
