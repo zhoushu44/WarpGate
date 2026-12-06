@@ -178,6 +178,25 @@ impl UserspaceStack {
         self.shared.is_dead()
     }
 
+    /// How many TCP sockets this stack currently holds, without blocking.
+    ///
+    /// In the CONNECT-IP data plane one socket is one client connection: the
+    /// tunnel itself is a single HTTP/2 stream carrying packets, so there is no
+    /// per-connection Cloudflare socket to leak the way `usque` leaks them.
+    /// What *can* leak is a socket whose owner task died without removing it
+    /// (the old bug that took the set from 46 to 360 sockets), so this count is
+    /// the h2 analogue of `health_max_conns`.
+    ///
+    /// `try_lock` on purpose: the pump holds this lock while it drives packets,
+    /// and a watchdog must never wait behind it — `None` means "busy, ask
+    /// again next round".
+    pub fn open_sockets_now(&self) -> Option<usize> {
+        match self.sockets.try_lock() {
+            Ok(set) => Some(set.iter().count()),
+            Err(_) => None,
+        }
+    }
+
     /// Build a stack over `tunnel`, using `local` as our address.
     ///
     /// `local` is the address Cloudflare assigned to the account

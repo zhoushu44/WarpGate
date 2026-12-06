@@ -7,6 +7,7 @@
   "health_check_interval": 600,
   "health_probe_batch": 8,
   "health_max_conns": 3,
+  "health_max_sockets": 128,
   "health_probe_concurrency": 8,
   "health_probe_timeout_seconds": 10,
   "health_probe_confirm_url": "http://cp.cloudflare.com/generate_204",

@@ -213,6 +213,11 @@ impl NativeTunnel {
         self.stack.is_dead()
     }
 
+    /// Open TCP sockets in the userspace stack, for the leak watchdog.
+    pub fn open_sockets(&self) -> Option<usize> {
+        self.stack.open_sockets_now()
+    }
+
     pub fn dial_fn(self: &Arc<Self>) -> crate::DialFn {
         let stack = self.stack.clone();
         Arc::new(move |target: String| {

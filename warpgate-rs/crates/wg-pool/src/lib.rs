@@ -61,6 +61,13 @@ pub struct Instance {
     /// counting a probe from that window as a failure restarted the same
     /// instance until it gave up.
     pub last_restart_at: std::sync::atomic::AtomicI64,
+    /// Consecutive sweeps in which the socket/socket-count watchdog tripped.
+    ///
+    /// One round above the threshold can be a burst of real traffic; two rounds
+    /// means something is stuck, and only then is a recycle worth the outage.
+    pub leak_streak: std::sync::atomic::AtomicU32,
+    /// When the last successful probe happened, in wall-clock millis.
+    pub last_ok_at: std::sync::atomic::AtomicI64,
     /// Consecutive *connection* failures reported by clients. Two in a row
     /// means the engine is wedged and gets restarted.
     pub conn_fail_count: std::sync::atomic::AtomicI64,
@@ -182,6 +189,43 @@ pub struct UsageDay {
     pub unbinds: i64,
 }
 
+/// What the health sweep has been doing, for the console and for alerts.
+///
+/// The probe loop used to be invisible: `unhealthy` was the only symptom, and
+/// that number lags by whole rounds. A sweep that overruns its own interval is
+/// the failure mode that hid for months, so the duration is reported next to
+/// the interval.
+#[derive(Default)]
+pub struct ProbeStats {
+    pub sweeps: std::sync::atomic::AtomicU64,
+    pub probes: std::sync::atomic::AtomicU64,
+    pub failures: std::sync::atomic::AtomicU64,
+    pub restarts: std::sync::atomic::AtomicU64,
+    pub confirms: std::sync::atomic::AtomicU64,
+    /// Wall-clock millis of the last sweep's start.
+    pub last_sweep_at: std::sync::atomic::AtomicI64,
+    /// Duration of the last sweep, in millis.
+    pub last_sweep_ms: std::sync::atomic::AtomicI64,
+    /// Instances probed in the last sweep.
+    pub last_sweep_probes: std::sync::atomic::AtomicU64,
+}
+
+/// What `dedupe_exit_ips` did to one instance.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DedupeOutcome {
+    pub index: i64,
+    /// Exit address before the attempt.
+    pub before: String,
+    /// Exit address afterwards (unchanged when skipped or dry-run).
+    pub after: String,
+    /// `dry_run` / `restarted` / `rebuilt` / `skipped_dedicated` / `skipped_missing` / `failed`
+    pub action: String,
+    /// Whether the instance ended up with an address nobody else reports.
+    pub unique: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A sticky-session binding.
 #[derive(Debug, Clone)]
 pub struct StickyEntry {
@@ -233,6 +277,14 @@ pub struct Manager {
     /// would rebuild their listeners from the boot-time list and silently
     /// reject the IPs the operator just added.
     live_whitelist: RwLock<Option<Vec<String>>>,
+    /// What the health sweep is actually doing. See [`ProbeStats`].
+    pub probe_stats: ProbeStats,
+    /// Indexes the operator stopped on purpose (`meta.json: paused`).
+    ///
+    /// Kept in memory and persisted in `meta.json`: the reconcile loop asks on
+    /// every pass, and re-reading 1000 meta files each minute (plus on every
+    /// `/api/stats` poll) is not a thing this process should do.
+    paused: RwLock<std::collections::HashSet<i64>>,
     /// Parsed whitelist, shared with every SOCKS listener.
     ///
     /// A single `Arc` for the whole pool: each listener holds a clone and reads
@@ -318,6 +370,11 @@ impl Manager {
         // Parse the boot list once; `set_whitelist` swaps the contents in place
         // so every listener sees the change without rebinding.
         let nets = wg_socks::parse_whitelist(&cfg.ip_whitelist).unwrap_or_default();
+        // One scan at start-up so an operator stop survives a process restart.
+        let paused = scan_paused(&base);
+        if !paused.is_empty() {
+            tracing::info!(paused = paused.len(), "启动时发现人工停止的实例");
+        }
         Self {
             cfg,
             base,
@@ -332,6 +389,8 @@ impl Manager {
             max_instances_override: std::sync::atomic::AtomicI64::new(RESIDENT_UNSET),
             config_path,
             live_whitelist: RwLock::new(None),
+            probe_stats: ProbeStats::default(),
+            paused: RwLock::new(paused),
             nets: Arc::new(std::sync::RwLock::new(nets)),
         }
     }
@@ -935,6 +994,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             fail_streak: std::sync::atomic::AtomicU32::new(0),
             last_fail_at: std::sync::atomic::AtomicI64::new(0),
             last_restart_at: std::sync::atomic::AtomicI64::new(0),
+            leak_streak: std::sync::atomic::AtomicU32::new(0),
+            last_ok_at: std::sync::atomic::AtomicI64::new(0),
             conn_fail_count: std::sync::atomic::AtomicI64::new(0),
             cf_last_code: RwLock::new(0),
             // The outbound dial for this instance's SOCKS5 listeners.
@@ -1371,7 +1432,15 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     ///
     /// Returns how many instances were stopped or started.
     pub async fn reconcile_resident(&self) -> Result<usize> {
-        let target = self.resident().max(0);
+        // Instances the operator stopped on purpose are not missing capacity.
+        // Counting them out of the target is what stops the 60 s loop from
+        // warm-starting them again (which is how `/api/stop` "came back" on its
+        // own within 11 minutes, with no probe and no log line).
+        let paused = self.paused_indexes().await;
+        let target = (self.resident().max(0) - paused.len() as i64).max(0);
+        if !paused.is_empty() {
+            tracing::debug!(paused = paused.len(), target, "目标数已扣除人工停止的实例");
+        }
         let mut running: Vec<i64> = {
             let map = self.instances.read().await;
             map.keys().copied().collect()
@@ -1410,6 +1479,10 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             }
         }
         idle_dirs.sort_unstable();
+
+        // Even with the target adjusted, never warm-start a paused directory:
+        // the operator may have stopped it *after* raising `resident_count`.
+        idle_dirs.retain(|i| !paused.contains(i));
 
         for idx in idle_dirs {
             if self.instances.read().await.len() as i64 >= target {
@@ -1462,6 +1535,14 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             return false;
         };
 
+        // An instance the operator stopped must stay stopped. `stop_instance`
+        // takes it out of the map, so this only covers the window where a pause
+        // races a sweep — but reviving from here would look exactly like the
+        // reconcile-loop bug this guard documents.
+        if inst.meta.read().await.paused {
+            return true;
+        }
+
         // No dial means no tunnel at all: that is a failure, not a no-op.
         let Some(dial) = inst.dial_now() else {
             self.mark_probe_failed(&inst).await;
@@ -1497,7 +1578,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         // which showed up as a pool reporting `available: 0, unhealthy: 10`
         // while 9 of its 10 ports were serving requests fine.
         if v6_url.is_empty() && v4_url.is_empty() {
-            inst.fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
+            Self::note_probe_ok(&inst);
             {
                 let mut m = inst.meta.write().await;
                 if m.status != status::RUNNING {
@@ -1533,7 +1614,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             // separates them, and this is what keeps the sweep from demoting
             // working instances over a blocked echo service.
             if self.confirm_alive(&dial, timeout).await {
-                inst.fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
+                Self::note_probe_ok(&inst);
                 {
                     let mut m = inst.meta.write().await;
                     if m.status != status::RUNNING {
@@ -1553,9 +1634,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             *inst.last_exit_ipv4.write().await = v4;
         }
 
-        inst.fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
-        inst.conn_fail_count
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        Self::note_probe_ok(&inst);
         {
             let mut m = inst.meta.write().await;
             if m.status != status::RUNNING {
@@ -1575,6 +1654,9 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         if url.is_empty() {
             return false;
         }
+        self.probe_stats
+            .confirms
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         wg_tunnel::probe_status(dial, url, timeout).await.is_some()
     }
 
@@ -1670,22 +1752,49 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     /// The threshold is deliberately well above normal usage (a healthy engine
     /// sits at 1-5) so an instance is not recycled for routine churn.
     async fn recycle_if_leaky(&self, idx: i64) {
-        let limit = self.cfg.health_max_conns.max(0) as usize;
+        let Some(inst) = self.get(idx).await else { return };
+
+        // What counts as a leak depends on the data plane. The `usque` child
+        // process leaks one Cloudflare socket per redial; the embedded
+        // CONNECT-IP path has no child at all, so the same watchdog used to be
+        // a silent no-op in production (`WARP_NATIVE=h2`). There the analogue is
+        // the userspace stack's socket set: one socket per client connection,
+        // which must return to zero when the client goes away.
+        //
+        // Two consecutive rounds above the limit are required, because one round
+        // can simply be a burst of real concurrent traffic.
+        let (limit, count, what) = match Self::find_engine_pid(&inst.dir) {
+            Some(pid) => (
+                self.cfg.health_max_conns.max(0) as usize,
+                Self::engine_conn_count(pid),
+                "引擎连接数",
+            ),
+            None => (
+                self.cfg.health_max_sockets.max(0) as usize,
+                inst.tunnel.resilient().and_then(|t| t.open_sockets()),
+                "隧道 socket 数",
+            ),
+        };
         if limit == 0 {
             return;
         }
-        let Some(inst) = self.get(idx).await else { return };
-        let Some(pid) = Self::find_engine_pid(&inst.dir) else { return };
-        let Some(n) = Self::engine_conn_count(pid) else { return };
+        let Some(n) = count else { return };
         if n < limit {
+            inst.leak_streak
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        tracing::warn!(
-            index = idx,
-            conns = n,
-            limit,
-            "引擎连接数异常，重启清理"
-        );
+
+        let streak = inst
+            .leak_streak
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        tracing::warn!(index = idx, conns = n, limit, streak, what, "连接数异常");
+        if streak < 2 {
+            return;
+        }
+        inst.leak_streak
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = self.restart_engine(idx).await {
             tracing::warn!(index = idx, error = %e, "清理重启失败");
         }
@@ -1728,6 +1837,66 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             let mut m = inst.meta.write().await;
             m.status = status::UNHEALTHY.to_string();
         }
+    }
+
+    /// A probe just succeeded: clear the failure bookkeeping and stamp the time.
+    fn note_probe_ok(inst: &Instance) {
+        use std::sync::atomic::Ordering::Relaxed;
+        inst.fail_streak.store(0, Relaxed);
+        inst.conn_fail_count.store(0, Relaxed);
+        inst.last_ok_at.store(now_millis(), Relaxed);
+    }
+
+    /// Stop an instance *and* record that a human asked for it.
+    ///
+    /// The difference from `stop_instance` matters: the reconcile loop treats a
+    /// missing instance as capacity to be refilled, so a bare stop came back on
+    /// its own (measured: under 11 minutes, with nothing in the log, because a
+    /// warm start never probes).
+    pub async fn pause_instance(&self, idx: i64) -> Result<()> {
+        self.stop_instance(idx).await?;
+        let dir = wg_store::dir(&self.base, idx);
+        let mut meta = wg_store::Meta::read(&dir)?.unwrap_or_default();
+        meta.index = idx;
+        meta.name = wg_store::name(idx);
+        meta.status = status::STOPPED.to_string();
+        meta.paused = true;
+        meta.write(&dir)?;
+        self.paused.write().await.insert(idx);
+        tracing::info!(index = idx, "实例已被人工停止（巡检与扩容都不会拉起）");
+        Ok(())
+    }
+
+    /// Start an instance the operator paused, clearing the pause flag first.
+    pub async fn resume_instance(&self, idx: i64) -> Result<()> {
+        let dir = wg_store::dir(&self.base, idx);
+        if let Some(mut meta) = wg_store::Meta::read(&dir)? {
+            if meta.paused {
+                meta.paused = false;
+                meta.write(&dir)?;
+            }
+        }
+        self.paused.write().await.remove(&idx);
+        self.start_instance(idx).await
+    }
+
+    /// Number of instances the operator stopped on purpose.
+    pub async fn paused_count(&self) -> usize {
+        self.paused_indexes().await.len()
+    }
+
+    /// Indexes the operator paused, read from `meta.json` on disk.
+    ///
+    /// Read from disk rather than kept in memory: the flag has to survive a
+    /// restart, and the pool already treats `meta.json` as the source of truth.
+    async fn paused_indexes(&self) -> Vec<i64> {
+        // In-memory set, not a fresh scan: `/api/stats` polls this and the
+        // console hits it every few seconds — 1000 `meta.json` reads per poll
+        // would be absurd. The set is filled at construction and kept in sync
+        // by `pause_instance` / `resume_instance`.
+        let mut out: Vec<i64> = self.paused.read().await.iter().copied().collect();
+        out.sort_unstable();
+        out
     }
 
     /// Start a stopped instance (warm path).
@@ -2140,9 +2309,29 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                     // (default 8) because each probe opens one stream through
                     // that instance's own tunnel.
                     let concurrency = self.cfg.health_probe_concurrency.clamp(1, 64) as usize;
+                    let sweep_started = std::time::Instant::now();
+                    self.probe_stats
+                        .last_sweep_at
+                        .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                     let batch = self
                         .probe_batch(&idxs, start, per_tick, concurrency, &cancel)
                         .await;
+
+                    // Observability: a sweep that cannot finish inside its own
+                    // interval is the failure mode that stayed invisible for
+                    // months, so the numbers go out through /api/stats.
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let probed = batch.len() as u64;
+                        let failed = batch.iter().filter(|(_, ok)| !ok).count() as u64;
+                        self.probe_stats.sweeps.fetch_add(1, Relaxed);
+                        self.probe_stats.probes.fetch_add(probed, Relaxed);
+                        self.probe_stats.failures.fetch_add(failed, Relaxed);
+                        self.probe_stats.last_sweep_probes.store(probed, Relaxed);
+                        self.probe_stats
+                            .last_sweep_ms
+                            .store(sweep_started.elapsed().as_millis() as i64, Relaxed);
+                    }
 
                     let mut restarted = 0usize;
                     for (idx, ok) in batch {
@@ -2177,6 +2366,9 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                             match self.restart_engine(idx).await {
                                 Ok(()) => {
                                     restarted += 1;
+                                    self.probe_stats
+                                        .restarts
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     inst.fail_streak
                                         .store(0, std::sync::atomic::Ordering::Relaxed);
                                     // Cap the repair work per round. A mass
@@ -2283,6 +2475,162 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         self.usage.read().await.clone()
     }
 
+    // ------------------------------------------------- duplicate exit addresses
+
+    /// Exit addresses reported by more than one instance, with their indexes.
+    ///
+    /// This is **not** two instances sharing an account. Measured on the live
+    /// pool 2026-12-06: 55 groups / 114 instances, every one with a different
+    /// private key and a different *assigned* IPv6 — Cloudflare NATs different
+    /// accounts onto the same observed egress address. So the console has to
+    /// report it rather than assume corruption, and any repair is a gamble that
+    /// has to be bounded.
+    pub async fn duplicate_exit_ips(&self) -> Vec<(String, Vec<i64>)> {
+        let mut by_ip: HashMap<String, Vec<i64>> = HashMap::new();
+        for inst in self.all().await {
+            let ip = inst.last_exit_ipv6.read().await.clone();
+            if ip.is_empty() {
+                continue;
+            }
+            by_ip.entry(ip).or_default().push(inst.index);
+        }
+        let mut out: Vec<(String, Vec<i64>)> = by_ip
+            .into_iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(ip, mut v)| {
+                v.sort_unstable();
+                (ip, v)
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// How many instances share their exit address with at least one other.
+    pub async fn shared_ip_instances(&self) -> usize {
+        self.duplicate_exit_ips()
+            .await
+            .into_iter()
+            .map(|(_, v)| v.len())
+            .sum()
+    }
+
+    /// Whether `ip` is also reported by some instance other than `except`.
+    async fn ip_is_shared(&self, ip: &str, except: i64) -> bool {
+        if ip.is_empty() {
+            return false;
+        }
+        for inst in self.all().await {
+            if inst.index == except {
+                continue;
+            }
+            if *inst.last_exit_ipv6.read().await == ip {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Try to give shared exits their own address again, cheapest lever first.
+    ///
+    /// 1. **A fresh handshake** (`restart_engine`) keeps the account and often
+    ///    lands on a different egress address. Free, no registration.
+    /// 2. **A rebuild** is a brand-new account: irreversible, and the
+    ///    registration API is rate-limited, so it is opt-in and capped.
+    ///
+    /// Dedicated pins are never touched (their address is a promise), and
+    /// `limit` bounds how many instances one call may disturb.
+    pub async fn dedupe_exit_ips(
+        &self,
+        limit: usize,
+        rebuild: bool,
+        dry_run: bool,
+    ) -> Vec<DedupeOutcome> {
+        let mut candidates: Vec<i64> = Vec::new();
+        for (_ip, idxs) in self.duplicate_exit_ips().await {
+            // Keep the first instance of each group where it is; re-home the
+            // rest.
+            candidates.extend(idxs.into_iter().skip(1));
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut out = Vec::new();
+        for idx in candidates.into_iter().take(limit) {
+            let Some(inst) = self.get(idx).await else {
+                out.push(DedupeOutcome {
+                    index: idx,
+                    before: String::new(),
+                    after: String::new(),
+                    action: "skipped_missing".into(),
+                    unique: false,
+                    error: None,
+                });
+                continue;
+            };
+            let before = inst.last_exit_ipv6.read().await.clone();
+            if inst.dedicated().await {
+                out.push(DedupeOutcome {
+                    index: idx,
+                    before: before.clone(),
+                    after: before,
+                    action: "skipped_dedicated".into(),
+                    unique: false,
+                    error: None,
+                });
+                continue;
+            }
+            if dry_run {
+                out.push(DedupeOutcome {
+                    index: idx,
+                    before: before.clone(),
+                    after: before,
+                    action: "dry_run".into(),
+                    unique: false,
+                    error: None,
+                });
+                continue;
+            }
+
+            let mut action = "restarted".to_string();
+            let mut error = None;
+            if let Err(e) = self.restart_engine(idx).await {
+                error = Some(e.to_string());
+            }
+
+            let mut after = match self.get(idx).await {
+                Some(i) => i.last_exit_ipv6.read().await.clone(),
+                None => String::new(),
+            };
+            if self.ip_is_shared(&after, idx).await && rebuild {
+                match self.rebuild(idx).await {
+                    Ok(()) => {
+                        action = "rebuilt".into();
+                        after = match self.get(idx).await {
+                            Some(i) => i.last_exit_ipv6.read().await.clone(),
+                            None => String::new(),
+                        };
+                    }
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        action = "failed".into();
+                    }
+                }
+            }
+
+            let unique = !self.ip_is_shared(&after, idx).await;
+            out.push(DedupeOutcome {
+                index: idx,
+                before,
+                after,
+                action,
+                unique,
+                error,
+            });
+        }
+        out
+    }
+
     // ------------------------------------------------- dedicated IP pins
 
     /// Pin (or unpin) an instance to its current exit IP.
@@ -2358,8 +2706,32 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
 // runtime") the moment `start_loops` clones it. The manager is shared behind an
 // `Arc` instead, so there is nothing to copy.
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// Indexes of directories whose `meta.json` says an operator stopped them.
+///
+/// Only used at construction; afterwards the live set is the source of truth.
+fn scan_paused(base: &std::path::Path) -> std::collections::HashSet<i64> {
+    let mut out = std::collections::HashSet::new();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix("warp-") else {
+            continue;
+        };
+        let Ok(idx) = rest.parse::<i64>() else { continue };
+        if wg_store::Meta::read(&e.path())
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.paused)
+        {
+            out.insert(idx);
+        }
+    }
+    out
+}
+
+fn now_millis() -> i64 {    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -2956,6 +3328,117 @@ mod tests {
             "the confirm probe must not leave a streak behind"
         );
         assert_eq!(inst.status_now(), status::RUNNING);
+    }
+
+    /// An operator stop must be remembered, not just applied.
+    ///
+    /// Regression: `/api/stop` removed the instance from the map, so the
+    /// reconcile loop saw a pool one short of `resident_count` and warm-started
+    /// the same directory on its next pass. Measured 2026-12-06: the "stopped"
+    /// port answered again in under 11 minutes and no restart was logged,
+    /// because a warm start never probes.
+    #[tokio::test]
+    async fn operator_stop_is_persisted_and_counted() {
+        let (m, t) = pool_with(2).await;
+        m.pause_instance(1).await.unwrap();
+
+        assert_eq!(m.count().await, 1, "a paused instance leaves the running map");
+        assert_eq!(m.paused_count().await, 1, "it must still be counted as paused");
+        let meta = wg_store::Meta::read(&wg_store::dir(t.path(), 1))
+            .unwrap()
+            .unwrap();
+        assert!(meta.paused, "the pause flag has to survive a restart");
+        assert_eq!(meta.status, status::STOPPED);
+    }
+
+    /// The reconcile loop must leave paused directories alone.
+    #[test]
+    fn reconcile_respects_an_operator_stop() {
+        let src = include_str!("lib.rs");
+        let body = src
+            .split("pub async fn reconcile_resident")
+            .nth(1)
+            .and_then(|s| s.split("/// Probe one instance").next())
+            .expect("reconcile_resident must exist");
+        assert!(
+            body.contains("paused_indexes"),
+            "the resident target must exclude operator-stopped instances"
+        );
+        assert!(
+            body.contains("idle_dirs.retain(|i| !paused.contains(i))"),
+            "a paused directory must never be warm-started"
+        );
+    }
+
+    /// Shared exit addresses are reported, and a dry run touches nothing.
+    #[tokio::test]
+    async fn duplicate_exit_ips_are_reported() {
+        let (m, _t) = pool_with(2).await;
+        for idx in 0..2 {
+            let inst = m.get(idx).await.unwrap();
+            *inst.last_exit_ipv6.write().await = "2a09:bac5:636b::1".into();
+        }
+
+        let dups = m.duplicate_exit_ips().await;
+        assert_eq!(dups.len(), 1, "one shared address: {dups:?}");
+        assert_eq!(dups[0].1, vec![0, 1]);
+        assert_eq!(m.shared_ip_instances().await, 2);
+
+        let out = m.dedupe_exit_ips(5, false, true).await;
+        assert_eq!(out.len(), 1, "only the second instance of a group is a candidate");
+        assert_eq!(out[0].action, "dry_run");
+        assert!(
+            !out[0].unique,
+            "a dry run cannot have changed the address"
+        );
+    }
+
+    /// The h2 leak watchdog must exist: `health_max_conns` counts sockets of a
+    /// child process that the embedded data plane does not have.
+    #[test]
+    fn leak_watchdog_covers_both_data_planes() {
+        let src = include_str!("lib.rs");
+        let body = src
+            .split("async fn recycle_if_leaky")
+            .nth(1)
+            .and_then(|s| s.split("\n    }").next())
+            .expect("recycle_if_leaky must exist");
+        assert!(
+            body.contains("health_max_sockets"),
+            "the embedded (WARP_NATIVE=h2) path needs its own threshold, or the \
+             watchdog is a silent no-op in production"
+        );
+        assert!(
+            body.contains("open_sockets"),
+            "the h2 count comes from the userspace stack"
+        );
+        assert!(
+            body.contains("leak_streak"),
+            "one busy round is not a leak; the decision needs two"
+        );
+    }
+
+    /// The sweep must publish what it did, or a runaway interval stays hidden.
+    #[test]
+    fn sweep_stats_are_recorded() {
+        let src = include_str!("lib.rs");
+        let body = src
+            .split("pub async fn health_loop")
+            .nth(1)
+            .and_then(|s| s.split("\n    }").next())
+            .expect("health_loop must exist");
+        for needle in [
+            "probe_stats",
+            "last_sweep_ms",
+            "last_sweep_probes",
+            "failures",
+            "restarts",
+        ] {
+            assert!(
+                body.contains(needle),
+                "the sweep must report `{needle}` so an overrun is visible"
+            );
+        }
     }
 
     /// `is_healthy_now` must not treat UNHEALTHY as healthy.

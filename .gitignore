@@ -7,3 +7,6 @@ logs/
 
 # 运行时生成
 config.local.json
+
+# 部署暂存（二进制/回滚手册，不入库）
+.deploy/

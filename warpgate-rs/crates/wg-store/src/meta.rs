@@ -67,6 +67,24 @@ pub struct Meta {
     /// `"embedded"` for this implementation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// Set by `POST /api/stop`: the operator wants this instance down.
+    ///
+    /// Deliberately distinct from `status == "stopped"`. `reconcile_resident`
+    /// also writes `stopped` when it shrinks the pool, and that one is
+    /// temporary — raising `resident_count` must bring those back. An operator
+    /// stop is intent, and the reconcile loop has to leave it alone.
+    ///
+    /// Measured 2026-12-06: `/api/stop` on index 500 came back on its own in
+    /// under 11 minutes, because `resident_count` was 1000, the map held 999,
+    /// and the warm-start path found the stopped directory on disk. There was
+    /// no restart in the log because no probe was involved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+}
+
+/// `skip_serializing_if` helper: `false` is the default, keep the file clean.
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// `skip_serializing_if` helper: treat 0 as "never set".
@@ -123,6 +141,7 @@ mod tests {
             dedicated_remark: None,
             dedicated_at: 0,
             engine: Some("embedded".into()),
+            paused: false,
         };
         let s = serde_json::to_string_pretty(&m).unwrap();
         // Two-space indent, keys in declaration order.
@@ -175,11 +194,13 @@ mod tests {
             dedicated_remark: Some("kept".into()),
             dedicated_at: 0,
             engine: Some("embedded".into()),
+            paused: true,
         };
         let tmp = tempfile::tempdir().unwrap();
         m.write(tmp.path()).unwrap();
         let back = Meta::read(tmp.path()).unwrap().unwrap();
-        assert_eq!(back, m);
+        assert_eq!(back, m, "the operator-stop flag must survive a restart");
+        assert!(back.paused, "a paused instance must stay paused on reload");
     }
 
     #[test]

@@ -29,6 +29,16 @@ pub struct Config {
     /// still leaving room for a transient redial. 0 disables the check.
     #[serde(default = "default_health_max_conns")]
     pub health_max_conns: i64,
+    /// Leak threshold for the embedded CONNECT-IP data plane, in open TCP
+    /// sockets.
+    ///
+    /// `health_max_conns` counts sockets of the `usque` child process and is a
+    /// no-op without one (`WARP_NATIVE=h2` is the production mode). In that
+    /// data plane each client connection is one smoltcp socket inside our own
+    /// process, so a leak shows up here instead. Set high enough that normal
+    /// concurrency never trips it; `0` disables the check.
+    #[serde(default = "default_health_max_sockets")]
+    pub health_max_sockets: i64,
     /// Instances probed in parallel inside one sweep.
     ///
     /// The sweep used to probe strictly one at a time, and a dead tunnel costs
@@ -187,6 +197,7 @@ impl Default for Config {
             health_check_interval: 600,
             health_probe_batch: 8,
             health_max_conns: 3,
+            health_max_sockets: 128,
             health_probe_concurrency: 8,
             health_probe_timeout_seconds: 10,
             health_probe_confirm_url: "http://cp.cloudflare.com/generate_204".into(),
@@ -343,6 +354,7 @@ mod tests {
             "health_probe_confirm_url",
             "health_restart_grace_seconds",
             "health_fail_min_gap_seconds",
+            "health_max_sockets",
         ] {
             v.as_object_mut().unwrap().remove(k);
         }
@@ -356,6 +368,7 @@ mod tests {
         );
         assert_eq!(c.health_restart_grace_seconds, 60);
         assert_eq!(c.health_fail_min_gap_seconds, 240);
+        assert_eq!(c.health_max_sockets, 128, "the h2 leak net must exist");
     }
 
     #[test]
@@ -486,6 +499,10 @@ fn default_health_probe_batch() -> i64 {
 
 fn default_health_max_conns() -> i64 {
     3
+}
+
+fn default_health_max_sockets() -> i64 {
+    128
 }
 
 fn default_health_probe_concurrency() -> i64 {

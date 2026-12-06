@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pool/status", get(handle_pool_status))
         .route("/api/pool/rotate", post(handle_rotate))
         .route("/api/pool/report", post(handle_report))
+        .route("/api/pool/dedupe", post(handle_dedupe))
         .route("/api/pool/dedicated", get(handle_dedicated_list))
         .route("/api/pool/dedicated/history", get(handle_dedicated_history))
         .route("/api/pool/dedicated/bind", post(handle_dedicated_bind))
@@ -313,6 +314,21 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
 
     let sessions = st.mgr.sticky_active().await as i64;
 
+    // Observability for the health sweep. `unhealthy` lags by whole rounds, so
+    // these are the numbers that actually say whether the sweep is winning:
+    // a sweep longer than its interval is the failure mode that stayed hidden.
+    use std::sync::atomic::Ordering::Relaxed;
+    let ps = &st.mgr.probe_stats;
+    let last_sweep_at = ps.last_sweep_at.load(Relaxed);
+    let last_sweep_age_s = if last_sweep_at > 0 {
+        (now_millis() - last_sweep_at) / 1000
+    } else {
+        -1
+    };
+    let paused = st.mgr.paused_count().await as i64;
+    let dup_groups = st.mgr.duplicate_exit_ips().await;
+    let dup_instances: i64 = dup_groups.iter().map(|(_, v)| v.len() as i64).sum();
+
     ok(json!({
         // console vocabulary
         "running_containers": running,
@@ -349,6 +365,25 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
         // reporting "not installed" made the status light look broken.
         "engine": "embedded-usque",
         "engine_running": true,
+        // --- observability (v0.13.32) ---
+        // Stopped on purpose by an operator; excluded from the resident target.
+        "paused": paused,
+        // Exit addresses shared by more than one instance. Cloudflare NATs
+        // different accounts together, so this is expected drift, not damage.
+        "duplicate_ips": dup_groups.len() as i64,
+        "ip_shared_instances": dup_instances,
+        "probe": {
+            "sweeps": ps.sweeps.load(Relaxed),
+            "probes": ps.probes.load(Relaxed),
+            "failures": ps.failures.load(Relaxed),
+            "restarts": ps.restarts.load(Relaxed),
+            "confirms": ps.confirms.load(Relaxed),
+            "last_sweep_age_s": last_sweep_age_s,
+            "last_sweep_ms": ps.last_sweep_ms.load(Relaxed),
+            "last_sweep_probes": ps.last_sweep_probes.load(Relaxed),
+            "interval_s": st.cfg.health_check_interval,
+            "concurrency": st.cfg.health_probe_concurrency,
+        },
     }))
 }
 
@@ -363,6 +398,16 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
 /// HTML console keeps working, and API clients written against Go still see
 /// what they expect.
 async fn handle_containers(State(st): State<AppState>) -> axum::response::Response {
+    // One pass over the pool, reused by every row: which exit addresses are
+    // shared (Cloudflare NAT puts different accounts on one egress address).
+    let shared: std::collections::HashMap<String, usize> = st
+        .mgr
+        .duplicate_exit_ips()
+        .await
+        .into_iter()
+        .map(|(ip, v)| (ip, v.len()))
+        .collect();
+    let now = now_millis();
     let mut out = Vec::new();
     for inst in st.mgr.all().await {
         let status = inst.status_now();
@@ -423,6 +468,13 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
             "cf_last_code": Value::Null,
             "dedicated": meta.dedicated,
             "pool_key": Value::Null,
+            // --- observability (v0.13.32) ---
+            // True when another instance reports the same exit address.
+            "ip_shared": shared.get(&exit_v6).copied().unwrap_or(0) > 1,
+            "paused": meta.paused,
+            "fail_streak": inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
+            "last_probe_age_s": age_secs(now, inst.last_ok_at.load(std::sync::atomic::Ordering::Relaxed)),
+            "last_restart_age_s": age_secs(now, inst.last_restart_at.load(std::sync::atomic::Ordering::Relaxed)),
 
             // --- Go/API shape, kept for non-console clients ---
             "name": name,
@@ -504,7 +556,10 @@ async fn handle_start(
     Json(req): Json<IndexRequest>,
 ) -> axum::response::Response {
     let idx = resolve_index(&req);
-    match st.mgr.start_instance(idx).await {
+    // `resume_instance` clears the operator-stop flag first. Without that a
+    // started instance would be stopped again by the reconcile loop, because
+    // `meta.json` still says "a human wants this down".
+    match st.mgr.resume_instance(idx).await {
         Ok(()) => ok(json!({ "started": idx })),
         Err(e) => internal(format!("启动 warp-{} 失败: {}", idx, e)),
     }
@@ -515,8 +570,12 @@ async fn handle_stop(
     Json(req): Json<IndexRequest>,
 ) -> axum::response::Response {
     let idx = resolve_index(&req);
-    match st.mgr.stop_instance(idx).await {
-        Ok(()) => ok(json!({ "stopped": idx })),
+    // `pause_instance`, not `stop_instance`: the reconcile loop refills a pool
+    // that is short of `resident_count`, and a bare stop looked exactly like
+    // missing capacity. Measured 2026-12-06: a stopped instance was warm-started
+    // again within 11 minutes with nothing in the log.
+    match st.mgr.pause_instance(idx).await {
+        Ok(()) => ok(json!({ "stopped": idx, "paused": true })),
         Err(wg_pool::PoolError::NotFound(_)) => not_found(format!("warp-{} 不存在", idx)),
         Err(e) => internal(format!("停止 warp-{} 失败: {}", idx, e)),
     }
@@ -1192,6 +1251,47 @@ async fn handle_report(
     }))
 }
 
+/// `POST /api/pool/dedupe` — try to give shared exit addresses their own.
+///
+/// Sharing is Cloudflare-side (different accounts, different assigned IPv6,
+/// one observed egress address), so a repair is a gamble: a fresh handshake
+/// often re-homes the exit with no cost, and only `rebuild: true` spends a
+/// registration. `limit` bounds how many instances one call may disturb.
+#[derive(Deserialize, Default)]
+struct DedupeRequest {
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Attempt a rebuild when the cheap re-handshake did not help.
+    #[serde(default)]
+    rebuild: bool,
+    /// Only report what would be done.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn handle_dedupe(
+    State(st): State<AppState>,
+    Json(body): Json<DedupeRequest>,
+) -> axum::response::Response {
+    let limit = body.limit.unwrap_or(5).clamp(1, 50);
+    let shared_before = st.mgr.shared_ip_instances().await;
+    let outcomes = st
+        .mgr
+        .dedupe_exit_ips(limit, body.rebuild, body.dry_run)
+        .await;
+    let fixed = outcomes.iter().filter(|o| o.unique).count();
+    let shared_after = st.mgr.shared_ip_instances().await;
+    ok(json!({
+        "limit": limit,
+        "dry_run": body.dry_run,
+        "rebuild": body.rebuild,
+        "shared_before": shared_before,
+        "shared_after": shared_after,
+        "fixed": fixed,
+        "outcomes": outcomes,
+    }))
+}
+
 /// `GET /api/pool/dedicated` — instances pinned to their current exit IP.
 async fn handle_dedicated_list(State(st): State<AppState>) -> axum::response::Response {
     let mut out = Vec::new();
@@ -1344,8 +1444,19 @@ async fn handle_creds_reset(State(_st): State<AppState>) -> axum::response::Resp
 }
 
 /// Milliseconds since the epoch.
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// Seconds between `ts` and `now`, or `-1` when `ts` was never set.
+///
+/// `-1` rather than `null` because the console renders numbers directly and a
+/// null showed up as "NaN 秒前".
+fn age_secs(now: i64, ts: i64) -> i64 {
+    if ts <= 0 {
+        -1
+    } else {
+        (now - ts) / 1000
+    }
+}
+
+fn now_millis() -> i64 {    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

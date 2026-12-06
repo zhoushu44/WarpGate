@@ -127,6 +127,15 @@ impl ResilientTunnel {
         self.reconnects.load(Ordering::Relaxed)
     }
 
+    /// Open sockets held by the live tunnel, or `None` while it is rebuilding.
+    ///
+    /// Used by the pool's leak watchdog in the CONNECT-IP data plane, where
+    /// there is no child process to count sockets on.
+    pub fn open_sockets(&self) -> Option<usize> {
+        let current = self.current.try_lock().ok()?;
+        current.as_ref()?.open_sockets()
+    }
+
     /// Whether a rebuild is in flight right now.
     ///
     /// The health sweep uses this to tell "being replaced" from "dead": with
