@@ -10,3 +10,4 @@ config.local.json
 
 # 部署暂存（二进制/回滚手册，不入库）
 .deploy/
+warpgate-rs/deploy2.ps1

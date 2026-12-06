@@ -10,3 +10,4 @@ verify-*.ps1
 compare-*.ps1
 debug-*.ps1
 probe-chat2api*.ps1
+# 部署脚本含生产口令，禁止入库
