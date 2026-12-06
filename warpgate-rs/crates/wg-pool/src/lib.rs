@@ -48,6 +48,19 @@ pub struct Instance {
     pub cf_check_count: std::sync::atomic::AtomicI64,
     /// Consecutive failures, for the reconnect backoff.
     pub fail_streak: std::sync::atomic::AtomicU32,
+    /// When the last *counted* failure happened, in wall-clock millis.
+    ///
+    /// Failures inside one sweep round are one observation, not two: the sweep
+    /// probes concurrently now, and `start`/`rebuild` also probe on demand, so
+    /// "two failures in a row" has to mean "two rounds apart" rather than "the
+    /// function was called twice".
+    pub last_fail_at: std::sync::atomic::AtomicI64,
+    /// When this instance's engine was last restarted, in wall-clock millis.
+    ///
+    /// A restarted tunnel spends its first seconds in the CONNECT-IP handshake;
+    /// counting a probe from that window as a failure restarted the same
+    /// instance until it gave up.
+    pub last_restart_at: std::sync::atomic::AtomicI64,
     /// Consecutive *connection* failures reported by clients. Two in a row
     /// means the engine is wedged and gets restarted.
     pub conn_fail_count: std::sync::atomic::AtomicI64,
@@ -230,6 +243,23 @@ pub struct Manager {
 
 /// Sentinel for "not overridden".
 const RESIDENT_UNSET: i64 = i64::MIN;
+
+/// How long a tunnel may sit mid-rebuild and still be exempt from a failed
+/// probe.
+///
+/// A rebuild is four CONNECT-IP attempts with backoff — normally well under
+/// 10 s, worst case around 30 s. Anything longer is a tunnel that is not coming
+/// back, and the sweep has to be allowed to say so.
+const REBUILD_EXEMPT: Duration = Duration::from_secs(120);
+
+/// Most engine restarts one sweep round may perform.
+///
+/// A restart is a full CONNECT-IP handshake plus a verification probe. When a
+/// whole block of instances dies at once (observed: 12 of 13 ports in the
+/// low-index range), restarting all of them in a row would both stall the sweep
+/// and hand Cloudflare a burst it answers with stream resets. The rest keep
+/// their `fail_streak` and are repaired over the following rounds.
+const MAX_RESTARTS_PER_SWEEP: usize = 20;
 
 /// A create action: build an instance at `idx` without touching Cloudflare.
 pub type CreateFn = Arc<
@@ -903,6 +933,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             cf_403_count: std::sync::atomic::AtomicI64::new(0),
             cf_check_count: std::sync::atomic::AtomicI64::new(0),
             fail_streak: std::sync::atomic::AtomicU32::new(0),
+            last_fail_at: std::sync::atomic::AtomicI64::new(0),
+            last_restart_at: std::sync::atomic::AtomicI64::new(0),
             conn_fail_count: std::sync::atomic::AtomicI64::new(0),
             cf_last_code: RwLock::new(0),
             // The outbound dial for this instance's SOCKS5 listeners.
@@ -1121,9 +1153,11 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         // Cloudflare's shared NAT. A failed probe leaves the column blank
         // rather than failing the instance.
         if opened > 0 {
-            // `ip_check_interval` is milliseconds; clamp to a sane probe
-            // timeout so a small value cannot fail a probe on a slow link.
-            let secs = (self.cfg.ip_check_interval.max(1) as u64 / 1000).max(5);
+            // A dedicated timeout, not `ip_check_interval`: that key is also
+            // used to pace exit-IP detection, and the live deployment has it at
+            // 60000 ms — which made every attach, and therefore every restart,
+            // block for two minutes per family when the exit was unreachable.
+            let secs = self.cfg.health_probe_timeout_seconds.clamp(3, 30) as u64;
             let timeout = Duration::from_secs(secs);
 
             let v6 = {
@@ -1430,25 +1464,30 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
 
         // No dial means no tunnel at all: that is a failure, not a no-op.
         let Some(dial) = inst.dial_now() else {
-            Self::mark_probe_failed(&inst).await;
+            self.mark_probe_failed(&inst).await;
             return false;
         };
 
-        // A tunnel that is being rebuilt right now is neither healthy nor
-        // dead. At 184 instances a reset lands every few seconds somewhere in
+        // A tunnel that is being rebuilt right now is neither healthy nor dead.
+        // At 184 instances a reset lands every few seconds somewhere in
         // the pool, so the sweep always catches a few instances mid-rebuild;
         // counting those as failures made `unhealthy` oscillate 3-4 on a pool
         // where every port answered (2026-11-19). The rebuild finishes in
         // ~200 ms normally; the next sweep will see the live tunnel.
+        //
+        // The exemption is time-boxed: a rebuild that never finishes is a dead
+        // tunnel, and exempting it forever is how instances stayed in rotation
+        // with every request through them hanging.
         if inst
             .tunnel
             .resilient()
-            .is_some_and(|t| t.is_reconnecting())
+            .is_some_and(|t| t.is_reconnecting() && t.reconnecting_for() < REBUILD_EXEMPT)
         {
             return true;
         }
 
-        let timeout = std::time::Duration::from_secs(12);
+        let timeout =
+            Duration::from_secs(self.cfg.health_probe_timeout_seconds.clamp(3, 30) as u64);
         let v6_url = self.cfg.ip_check_url_v6.trim().to_string();
         let v4_url = self.cfg.ip_check_url.trim().to_string();
 
@@ -1468,21 +1507,42 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             return true;
         }
 
-        let v6 = if v6_url.is_empty() {
-            String::new()
-        } else {
-            wg_tunnel::probe_exit(&dial, &v6_url, timeout).await.0
+        // Both families at once. Sequentially, a dead tunnel costs two full
+        // timeouts per probe, which is what made a 1000-instance sweep unable to
+        // finish inside its own interval.
+        let probe_v6 = async {
+            if v6_url.is_empty() {
+                String::new()
+            } else {
+                wg_tunnel::probe_exit(&dial, &v6_url, timeout).await.0
+            }
         };
-        let v4 = if v4_url.is_empty() {
-            String::new()
-        } else {
-            wg_tunnel::probe_exit(&dial, &v4_url, timeout).await.1
+        let probe_v4 = async {
+            if v4_url.is_empty() {
+                String::new()
+            } else {
+                wg_tunnel::probe_exit(&dial, &v4_url, timeout).await.1
+            }
         };
+        let (v6, v4) = tokio::join!(probe_v6, probe_v4);
 
-        // Either address answering proves the tunnel carries traffic: v6 is the
-        // per-account identity, v4 is the shared NAT pool.
         if v6.is_empty() && v4.is_empty() {
-            Self::mark_probe_failed(&inst).await;
+            // Second opinion before calling it dead. "The tunnel is dead" and
+            // "this exit cannot reach the IP-echo endpoint" look identical to
+            // the probes above; an endpoint that only has to answer `204`
+            // separates them, and this is what keeps the sweep from demoting
+            // working instances over a blocked echo service.
+            if self.confirm_alive(&dial, timeout).await {
+                inst.fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut m = inst.meta.write().await;
+                    if m.status != status::RUNNING {
+                        m.status = status::RUNNING.to_string();
+                    }
+                }
+                return true;
+            }
+            self.mark_probe_failed(&inst).await;
             return false;
         }
 
@@ -1503,6 +1563,19 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             }
         }
         true
+    }
+
+    /// Ask the confirm endpoint whether the tunnel still moves bytes.
+    ///
+    /// Any HTTP answer counts: a 404 from a captive-portal endpoint still proves
+    /// the exit carried a request and brought a response back. No answer at all
+    /// (timeout, refused, reset) is the only failure.
+    async fn confirm_alive(&self, dial: &wg_tunnel::DialFn, timeout: Duration) -> bool {
+        let url = self.cfg.health_probe_confirm_url.trim();
+        if url.is_empty() {
+            return false;
+        }
+        wg_tunnel::probe_status(dial, url, timeout).await.is_some()
     }
 
     /// Find the `usque socks` process serving one instance.
@@ -1622,12 +1695,35 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     ///
     /// Two consecutive misses are required before demoting, so one slow probe
     /// against a temporarily busy endpoint does not take the instance out of
-    /// rotation.
-    async fn mark_probe_failed(inst: &Arc<Instance>) {
-        let n = inst
-            .fail_streak
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
+    /// rotation. Two guards keep that rule honest now that probes run
+    /// concurrently and on demand:
+    ///
+    /// * a restarted instance gets `health_restart_grace_seconds` of quiet —
+    ///   its tunnel is still handshaking, and counting that restarted the same
+    ///   instance round after round;
+    /// * two failures closer together than `health_fail_min_gap_seconds` are
+    ///   one observation, so `start`/`rebuild`'s on-demand probe cannot supply
+    ///   the second half of a "consecutive" pair.
+    async fn mark_probe_failed(&self, inst: &Arc<Instance>) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let now = now_millis();
+        let grace = self.cfg.health_restart_grace_seconds.max(0) * 1000;
+        let restarted = inst.last_restart_at.load(Relaxed);
+        if restarted != 0 && now.saturating_sub(restarted) < grace {
+            tracing::debug!(index = inst.index, "重启宽限期内，不计失败");
+            return;
+        }
+
+        let gap = self.cfg.health_fail_min_gap_seconds.max(0) * 1000;
+        let last = inst.last_fail_at.load(Relaxed);
+        if last != 0 && now.saturating_sub(last) < gap {
+            tracing::debug!(index = inst.index, "同一轮内的重复失败，不叠加");
+            return;
+        }
+
+        inst.last_fail_at.store(now, Relaxed);
+        let n = inst.fail_streak.fetch_add(1, Relaxed) + 1;
         if n >= 2 {
             let mut m = inst.meta.write().await;
             m.status = status::UNHEALTHY.to_string();
@@ -1740,6 +1836,10 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             .get(&idx)
             .cloned()
             .ok_or(PoolError::NotFound(idx))?;
+        // Stamp before anything else: `attach_data_plane` probes the new
+        // tunnel, and that probe must not be able to count as a failure.
+        inst.last_restart_at
+            .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
         inst.tunnel.stop();
 
         // Step 2: kill the process that owns the sockets, and wait for the
@@ -1755,6 +1855,16 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         // Step 3: rebuild the data plane on the *same* `Instance`, so the
         // listeners and their ports survive.
         self.attach_data_plane(idx).await;
+
+        // Step 4: verify. `attach_data_plane` installs a dial but does not
+        // publish a status, and only a successful probe sets `running` again.
+        // Without this call a recovered instance stayed `unhealthy` — and
+        // therefore out of rotation — until the sweep happened to reach its
+        // index again, which at 1000 instances is tens of minutes of lost
+        // capacity for a tunnel that is already fine.
+        if !self.probe_one(idx).await {
+            tracing::warn!(index = idx, "重启后复验仍未恢复");
+        }
         Ok(())
     }
 
@@ -2019,13 +2129,26 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                     let start = self.probe_cursor.fetch_add(per_tick, std::sync::atomic::Ordering::Relaxed)
                         % idxs.len();
 
+                    // Probe with a small, fixed fan-out.
+                    //
+                    // One-at-a-time could not cover the pool inside its own
+                    // interval once the pool grew: a dead tunnel costs a full
+                    // timeout, so a sweep of 1000 instances behind 80 dead ones
+                    // ran far past `health_check_interval`, the tick slipped,
+                    // and dead ports stayed in rotation for over an hour while
+                    // the console called them healthy. The fan-out is kept low
+                    // (default 8) because each probe opens one stream through
+                    // that instance's own tunnel.
+                    let concurrency = self.cfg.health_probe_concurrency.clamp(1, 64) as usize;
+                    let batch = self
+                        .probe_batch(&idxs, start, per_tick, concurrency, &cancel)
+                        .await;
+
                     let mut restarted = 0usize;
-                    for k in 0..per_tick.min(idxs.len()) {
+                    for (idx, ok) in batch {
                         if cancel.is_cancelled() {
                             return;
                         }
-                        let idx = idxs[(start + k) % idxs.len()];
-                        let ok = self.probe_one(idx).await;
                         if ok {
                             // A tunnel that still answers can nevertheless be
                             // hoarding sockets: usque runs with
@@ -2056,6 +2179,23 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                                     restarted += 1;
                                     inst.fail_streak
                                         .store(0, std::sync::atomic::Ordering::Relaxed);
+                                    // Cap the repair work per round. A mass
+                                    // death (the whole low-index block at once)
+                                    // would otherwise queue every restart back
+                                    // to back — each one is a fresh CONNECT-IP
+                                    // handshake, and a hundred of them in a row
+                                    // is exactly the thundering herd that makes
+                                    // Cloudflare reset streams. The leftovers
+                                    // keep their streak and are picked up next
+                                    // round.
+                                    if restarted >= MAX_RESTARTS_PER_SWEEP {
+                                        tracing::info!(
+                                            restarted,
+                                            cap = MAX_RESTARTS_PER_SWEEP,
+                                            "本轮重启已达上限，其余留给下一轮"
+                                        );
+                                        break;
+                                    }
                                 }
                                 Err(e) => tracing::warn!(
                                     index = idx,
@@ -2072,6 +2212,51 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                 }
             }
         }
+    }
+
+    /// Probe `count` instances from the rotating cursor, at most `concurrency`
+    /// in flight.
+    ///
+    /// The fan-out lives here rather than inside `probe_one` so the sweep can
+    /// keep a hard ceiling on how many tunnels it touches at once: 1000 probes
+    /// launched together would mean 1000 simultaneous CONNECT-IP streams from
+    /// one source address, which is exactly what makes Cloudflare reset them.
+    ///
+    /// Results come back in completion order; each carries its own index, so
+    /// the caller never has to trust position.
+    async fn probe_batch(
+        self: &Arc<Self>,
+        idxs: &[i64],
+        start: usize,
+        count: usize,
+        concurrency: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Vec<(i64, bool)> {
+        let n = count.min(idxs.len());
+        let conc = concurrency.max(1);
+        let mut out = Vec::with_capacity(n);
+        let mut set = tokio::task::JoinSet::new();
+        let mut queued = 0usize;
+
+        while queued < n || !set.is_empty() {
+            // A 700-probe round is minutes long; shutting down must not wait for
+            // it. Dropping the `JoinSet` aborts whatever is still in flight.
+            if cancel.is_cancelled() {
+                break;
+            }
+            while queued < n && set.len() < conc {
+                let idx = idxs[(start + queued) % idxs.len()];
+                queued += 1;
+                let mgr = self.clone();
+                set.spawn(async move { (idx, mgr.probe_one(idx).await) });
+            }
+            match set.join_next().await {
+                Some(Ok(pair)) => out.push(pair),
+                Some(Err(e)) => tracing::warn!(error = %e, "探测任务异常结束"),
+                None => break,
+            }
+        }
+        out
     }
 
     // ------------------------------------------------------------- usage
@@ -2662,6 +2847,10 @@ mod tests {
             "one miss is not enough to demote (anycast node rotation)"
         );
 
+        // Two failures must be two rounds apart, so pretend the previous round
+        // was a full sweep ago. (The gap rule itself is covered below.)
+        inst.last_fail_at.store(0, std::sync::atomic::Ordering::Relaxed);
+
         // Second consecutive miss demotes.
         assert!(!m.probe_one(0).await);
         assert_eq!(
@@ -2669,6 +2858,104 @@ mod tests {
             status::UNHEALTHY,
             "two consecutive misses must take the instance out of rotation"
         );
+    }
+
+    /// Failures inside one sweep round are one observation, not two.
+    ///
+    /// Regression risk: with the on-demand probes (`start`, `rebuild`) and the
+    /// confirm pass, two calls could arrive seconds apart from the same dead
+    /// tunnel. Counting both demoted instances on a single bad moment.
+    #[tokio::test]
+    async fn a_second_failure_inside_the_gap_is_not_counted() {
+        let (m, _t) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+
+        assert!(!m.probe_one(0).await);
+        assert!(!m.probe_one(0).await, "still failing, but same round");
+        assert_eq!(
+            inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the second failure inside the gap must not stack"
+        );
+        assert_eq!(
+            inst.status_now(),
+            status::RUNNING,
+            "one observation is not enough to demote"
+        );
+    }
+
+    /// A freshly restarted instance gets a quiet window.
+    ///
+    /// Its tunnel is still doing the CONNECT-IP handshake; counting that as a
+    /// failure restarted the same instance round after round.
+    #[tokio::test]
+    async fn restart_grace_suppresses_failure_counting() {
+        let (m, _t) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+
+        inst.last_restart_at
+            .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+        assert!(!m.probe_one(0).await, "the probe itself still fails");
+        assert_eq!(
+            inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "inside the restart grace window nothing may be counted"
+        );
+
+        // Once the window is over, the same failure counts again.
+        inst.last_restart_at.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!m.probe_one(0).await);
+        assert_eq!(
+            inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "after the grace window the failure must count"
+        );
+    }
+
+    /// A bodyless `204` through the tunnel proves it is alive.
+    ///
+    /// The IP-echo probes return an empty string for a 204 (no body to parse),
+    /// which used to look exactly like a dead tunnel. The confirm endpoint is
+    /// what stops the sweep from demoting instances whose exit merely cannot
+    /// reach `api6.ipify.org`.
+    #[tokio::test]
+    async fn confirm_probe_keeps_a_tunnel_the_ip_echo_cannot_reach() {
+        let (m, _t) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+
+        // Every request through this dial gets a `204 No Content`, so the echo
+        // probes see an empty body while the confirm probe sees a real answer.
+        let dial: wg_tunnel::DialFn = Arc::new(|_t| {
+            Box::pin(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                tokio::spawn(async move {
+                    if let Ok((mut c, _)) = listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        let _ = c.read(&mut buf).await;
+                        let _ = c
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = c.shutdown().await;
+                    }
+                });
+                let s = tokio::net::TcpStream::connect(addr).await?;
+                Ok(Box::new(s) as wg_tunnel::AnyStream)
+            })
+        });
+        *inst.dial.write().await = Some(dial);
+
+        assert!(
+            m.probe_one(0).await,
+            "a 204 answer through the tunnel means it is carrying traffic"
+        );
+        assert_eq!(
+            inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the confirm probe must not leave a streak behind"
+        );
+        assert_eq!(inst.status_now(), status::RUNNING);
     }
 
     /// `is_healthy_now` must not treat UNHEALTHY as healthy.
@@ -2693,6 +2980,37 @@ mod tests {
         assert!(
             body.contains("health_loop"),
             "start_loops must spawn health_loop, otherwise failed probes are never repaired"
+        );
+    }
+
+    /// The sweep must probe with a bounded fan-out, and that fan-out must be
+    /// configurable: a serial sweep cannot cover 1000 instances inside its own
+    /// interval once a few tunnels are dead, because each dead probe burns a
+    /// full timeout.
+    #[test]
+    fn health_loop_probes_with_a_bounded_fan_out() {
+        let src = include_str!("lib.rs");
+        let body = src
+            .split("pub async fn health_loop")
+            .nth(1)
+            .and_then(|s| s.split("\n    }").next())
+            .expect("health_loop must exist");
+        assert!(
+            body.contains("probe_batch"),
+            "the sweep must batch its probes instead of awaiting each one"
+        );
+        assert!(
+            body.contains("health_probe_concurrency"),
+            "the fan-out must be configurable"
+        );
+        assert!(
+            src.contains(".clamp(1, 64)"),
+            "the fan-out needs a hard ceiling: 1000 simultaneous CONNECT-IP \
+             streams from one address is what makes Cloudflare reset them"
+        );
+        assert!(
+            src.contains("async fn probe_batch"),
+            "probe_batch must own the fan-out"
         );
     }
 
@@ -3087,8 +3405,8 @@ mod tests {
         // branch, otherwise it is dead code. Search past the `No dial means no
         // tunnel` guard, which legitimately fails earlier.
         let after_dial = body
-            .find("let timeout = std::time::Duration::from_secs(12)")
-            .expect("probe_one must set a timeout after the dial guard");
+            .find("health_probe_timeout_seconds")
+            .expect("probe_one must resolve its timeout after the dial guard");
         let skip = body.find("v6_url.is_empty() && v4_url.is_empty()").unwrap();
         let fail_after = body[after_dial..]
             .find("mark_probe_failed")
@@ -3134,6 +3452,17 @@ mod tests {
             !body.contains("start_with_config"),
             "restart must not go through start_with_config: it replaces the Instance and \
              discards the SOCKS listeners, which is exactly what made the old restart a no-op"
+        );
+        assert!(
+            body.contains("last_restart_at"),
+            "restart must stamp the grace window, otherwise the probe that runs while the \
+             new tunnel is still handshaking counts as a failure"
+        );
+        assert!(
+            body.contains("probe_one"),
+            "restart must verify immediately: attach_data_plane publishes no status, so \
+             without a probe the recovered instance stays `unhealthy` — out of rotation — \
+             until the sweep happens to reach its index again"
         );
     }
 

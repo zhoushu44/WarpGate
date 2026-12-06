@@ -826,6 +826,68 @@ pub async fn probe_exit(dial: &DialFn, url: &str, timeout: Duration) -> (String,
     (String::new(), String::new())
 }
 
+/// Fetch `url` through the tunnel and return its HTTP status code.
+///
+/// This is the "is this tunnel carrying traffic at all" question, asked of an
+/// endpoint that answers with a bare status (`204`) and an empty body.
+/// [`probe_exit`] cannot answer it: it treats the body as an IP literal, so a
+/// 204 looks exactly like a dead tunnel.
+///
+/// `None` means the request itself failed — no stream, no response head, or a
+/// head that is not HTTP. A returned code is a real answer, even a 4xx: the
+/// tunnel moved bytes, which is all the caller needs to know.
+pub async fn probe_status(dial: &DialFn, url: &str, timeout: Duration) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let target = parse_http_target(url)?;
+
+    let mut stream = match tokio::time::timeout(timeout, dial(target)).await {
+        Ok(Ok(s)) => s,
+        _ => return None,
+    };
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: warpgate/1.0\r\n\r\n",
+        path_of(url),
+        host_of(url)
+    );
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return None;
+    }
+
+    // Only the status line matters, so stop as soon as the head is complete.
+    // `Connection: close` means some servers answer 204 and shut the socket
+    // down without ever sending the terminator, hence the EOF fallback.
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 256];
+    loop {
+        match tokio::time::timeout(timeout, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return parse_status_line(&String::from_utf8_lossy(&buf[..pos]));
+                }
+                if buf.len() > 4096 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    parse_status_line(&String::from_utf8_lossy(&buf))
+}
+
+/// `HTTP/1.1 204 No Content` -> `204`. Anything else -> `None`.
+fn parse_status_line(head: &str) -> Option<u16> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
 /// `https://host:port/path` -> `host:port` to dial for a probe.
 ///
 /// Always port 80 unless the URL names one explicitly. The echo endpoints this
@@ -908,6 +970,63 @@ mod probe_tests {
         let out =
             probe_exit_ipv6(&dial, "https://api6.ipify.org", Duration::from_millis(200)).await;
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn status_line_parsing() {
+        assert_eq!(parse_status_line("HTTP/1.1 204 No Content"), Some(204));
+        assert_eq!(parse_status_line("HTTP/1.1 301 Moved Permanently"), Some(301));
+        assert_eq!(parse_status_line("HTTP/2 200"), Some(200));
+        assert_eq!(parse_status_line("<html>nope</html>"), None);
+        assert_eq!(parse_status_line(""), None);
+    }
+
+    /// A dial that answers every connection with one canned HTTP response.
+    fn canned_dial(response: &'static [u8]) -> DialFn {
+        Arc::new(move |_t| {
+            Box::pin(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                tokio::spawn(async move {
+                    if let Ok((mut c, _)) = listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        let _ = c.read(&mut buf).await;
+                        let _ = c.write_all(response).await;
+                        let _ = c.shutdown().await;
+                    }
+                });
+                let s = tokio::net::TcpStream::connect(addr).await?;
+                Ok(Box::new(s) as crate::AnyStream)
+            })
+        })
+    }
+
+    /// The whole point of the second probe target: a `204` has no body, so
+    /// `probe_exit` cannot see it, and a dead tunnel must not look the same as
+    /// a blocked IP-echo endpoint.
+    #[tokio::test]
+    async fn probe_status_reads_a_204() {
+        let dial = canned_dial(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        let code = probe_status(
+            &dial,
+            "http://cp.cloudflare.com/generate_204",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(code, Some(204), "a bodyless 204 must still be a real answer");
+    }
+
+    #[tokio::test]
+    async fn probe_status_is_none_when_the_dial_fails() {
+        let dial: DialFn = Arc::new(|_t| {
+            Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no")) })
+        });
+        assert_eq!(
+            probe_status(&dial, "http://cp.cloudflare.com/generate_204", Duration::from_millis(200))
+                .await,
+            None
+        );
     }
 }
 #[cfg(test)]

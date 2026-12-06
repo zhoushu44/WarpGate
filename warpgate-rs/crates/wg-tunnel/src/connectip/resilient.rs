@@ -11,7 +11,7 @@
 //! if the tunnel is dead (or the dial fails because it died) the wrapper
 //! rebuilds it and retries once.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +56,13 @@ pub struct ResilientTunnel {
     /// Whether a reconnect is already in flight, so a burst of failed dials
     /// does not start a reconnect storm.
     reconnecting: AtomicBool,
+    /// When the in-flight reconnect started, in wall-clock millis.
+    ///
+    /// The health sweep exempts a tunnel that is mid-rebuild from being counted
+    /// as dead. That exemption has to expire: a rebuild that never finishes is
+    /// a dead tunnel, and exempting it forever is exactly how instances stayed
+    /// in rotation with every request through them hanging.
+    reconnect_started_ms: AtomicI64,
     /// Reconnect attempts, for the console/logs.
     reconnects: AtomicU64,
 }
@@ -102,6 +109,7 @@ impl ResilientTunnel {
                         current: Mutex::new(Some(t)),
                         dead: AtomicBool::new(false),
                         reconnecting: AtomicBool::new(false),
+                        reconnect_started_ms: AtomicI64::new(0),
                         reconnects: AtomicU64::new(0),
                     });
                 }
@@ -128,6 +136,27 @@ impl ResilientTunnel {
     /// a pool where every port answered.
     pub fn is_reconnecting(&self) -> bool {
         self.reconnecting.load(Ordering::SeqCst)
+    }
+
+    /// How long the in-flight rebuild has been running.
+    ///
+    /// `ZERO` when no rebuild is running. The health sweep only honours the
+    /// "mid-rebuild, do not count this" exemption while this stays under its
+    /// budget — a rebuild that hangs must end up counting as a failure instead
+    /// of masking a dead tunnel forever.
+    pub fn reconnecting_for(&self) -> Duration {
+        if !self.reconnecting.load(Ordering::SeqCst) {
+            return Duration::ZERO;
+        }
+        let started = self.reconnect_started_ms.load(Ordering::SeqCst);
+        if started <= 0 {
+            return Duration::ZERO;
+        }
+        let now = now_millis();
+        if now <= started {
+            return Duration::ZERO;
+        }
+        Duration::from_millis((now - started) as u64)
     }
 
     /// Mark the current tunnel dead so the next dial rebuilds it.
@@ -214,8 +243,12 @@ impl ResilientTunnel {
             return Err("tunnel rebuild timed out".into());
         }
 
+        // Stamp the start of *our* rebuild, so waiters and the health sweep can
+        // tell a rebuild that is making progress from one that is stuck.
+        self.reconnect_started_ms.store(now_millis(), Ordering::SeqCst);
         let result = self.rebuild().await;
         self.reconnecting.store(false, Ordering::SeqCst);
+        self.reconnect_started_ms.store(0, Ordering::SeqCst);
         result
     }
 
@@ -309,6 +342,16 @@ fn split_target(target: &str) -> std::io::Result<(&str, u16)> {
         .parse()
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad port"))?;
     Ok((host, port))
+}
+
+/// Wall-clock millis. Only used for durations, so a clock step backwards is
+/// handled by the callers comparing with `<=`.
+fn now_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 

@@ -29,6 +29,47 @@ pub struct Config {
     /// still leaving room for a transient redial. 0 disables the check.
     #[serde(default = "default_health_max_conns")]
     pub health_max_conns: i64,
+    /// Instances probed in parallel inside one sweep.
+    ///
+    /// The sweep used to probe strictly one at a time, and a dead tunnel costs
+    /// a full timeout on *each* address family, so a 1000-instance pool could
+    /// not be covered inside its own interval: the tick slipped, `fail_streak`
+    /// never reached 2, and a dead port stayed in rotation for over an hour
+    /// while the console showed it healthy. 8 is deliberately low — every probe
+    /// opens one stream to Cloudflare through that instance's own tunnel, and
+    /// the point is to catch dead ports without disturbing live traffic.
+    #[serde(default = "default_health_probe_concurrency")]
+    pub health_probe_concurrency: i64,
+    /// Per-request timeout of a health probe, in seconds.
+    ///
+    /// Separate from `ip_check_interval` on purpose: that key is milliseconds
+    /// and is also used to pace exit-IP detection, so a deployment that set it
+    /// to 60000 made every dead probe block for two minutes.
+    #[serde(default = "default_health_probe_timeout")]
+    pub health_probe_timeout_seconds: i64,
+    /// Second opinion for a failed probe: an endpoint that answers a bare
+    /// status code (typically a 204).
+    ///
+    /// "The tunnel is dead" and "the IP-echo endpoint is unreachable from this
+    /// exit" look identical to `ip_check_url`. Asking something that only has
+    /// to return `204` tells them apart, which is what keeps the sweep from
+    /// killing perfectly good instances. Empty disables the check.
+    #[serde(default = "default_health_confirm_url")]
+    pub health_probe_confirm_url: String,
+    /// Do not count probe failures for this long after a restart.
+    ///
+    /// A restarted tunnel is still doing its CONNECT-IP handshake when the next
+    /// probe arrives; counting that as a failure restarted the same instance
+    /// over and over.
+    #[serde(default = "default_health_restart_grace")]
+    pub health_restart_grace_seconds: i64,
+    /// Minimum gap between two *counted* failures for one instance.
+    ///
+    /// Failures inside one sweep round are one observation, not two. Without
+    /// this, the on-demand probes (`start`, `rebuild`, the confirm pass) could
+    /// demote an instance on a single bad moment.
+    #[serde(default = "default_health_fail_gap")]
+    pub health_fail_min_gap_seconds: i64,
     pub bind_address: String,
     pub mode: String,
     pub base_port: i64,
@@ -146,6 +187,11 @@ impl Default for Config {
             health_check_interval: 600,
             health_probe_batch: 8,
             health_max_conns: 3,
+            health_probe_concurrency: 8,
+            health_probe_timeout_seconds: 10,
+            health_probe_confirm_url: "http://cp.cloudflare.com/generate_204".into(),
+            health_restart_grace_seconds: 60,
+            health_fail_min_gap_seconds: 240,
             bind_address: "0.0.0.0".into(),
             mode: "resident".into(),
             base_port: 10010,
@@ -285,9 +331,35 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The health-tuning keys must default when absent: the live deployment's
+    /// `config.json` predates them, and a missing field must never fail the
+    /// load (that would take the pool down on upgrade).
     #[test]
-    fn ip_whitelist_accepts_both_on_disk_shapes() {
-        // Merge each shape into a full config so only the whitelist differs.
+    fn health_keys_default_when_absent() {
+        let mut v = serde_json::to_value(Config::default()).unwrap();
+        for k in [
+            "health_probe_concurrency",
+            "health_probe_timeout_seconds",
+            "health_probe_confirm_url",
+            "health_restart_grace_seconds",
+            "health_fail_min_gap_seconds",
+        ] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let c: Config = serde_json::from_value(v).expect("must parse without the health keys");
+        assert_eq!(c.health_probe_concurrency, 8, "probe fan-out must be gentle");
+        assert_eq!(c.health_probe_timeout_seconds, 10);
+        assert!(
+            c.health_probe_confirm_url.ends_with("/generate_204"),
+            "the confirm probe needs a 204 endpoint, got {:?}",
+            c.health_probe_confirm_url
+        );
+        assert_eq!(c.health_restart_grace_seconds, 60);
+        assert_eq!(c.health_fail_min_gap_seconds, 240);
+    }
+
+    #[test]
+    fn ip_whitelist_accepts_both_on_disk_shapes() {        // Merge each shape into a full config so only the whitelist differs.
         let base = serde_json::to_value(Config::default()).unwrap();
 
         let mut plain_json = base.clone();
@@ -414,4 +486,26 @@ fn default_health_probe_batch() -> i64 {
 
 fn default_health_max_conns() -> i64 {
     3
+}
+
+fn default_health_probe_concurrency() -> i64 {
+    8
+}
+
+fn default_health_probe_timeout() -> i64 {
+    10
+}
+
+fn default_health_confirm_url() -> String {
+    // Cloudflare's own captive-portal endpoint: it answers `204` with no body,
+    // is reachable from a WARP exit, and is not an IP echo.
+    "http://cp.cloudflare.com/generate_204".into()
+}
+
+fn default_health_restart_grace() -> i64 {
+    60
+}
+
+fn default_health_fail_gap() -> i64 {
+    240
 }
