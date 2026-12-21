@@ -78,7 +78,7 @@ pub struct Instance {
     /// Listeners read this slot per connection (see [`Manager::live_dial`]),
     /// so replacing it takes effect on the next request without rebinding.
     dial: RwLock<Option<wg_tunnel::DialFn>>,
-    /// The running SOCKS5 listener tasks.
+    /// The SOCKS5 listener tasks.
     ///
     /// Bound once per instance and kept across data-plane restarts: the
     /// listener reads `dial` per connection, so rebuilding the tunnel does not
@@ -86,7 +86,19 @@ pub struct Instance {
     /// socket). Aborting these on stop/delete is what actually frees the port —
     /// dropping the `Instance` alone never did, so a stopped instance kept
     /// accepting TCP with no tunnel behind it.
-    listeners: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Serializes setup/teardown so a concurrent repair cannot race a bind and
+    /// mistake its own socket for an external `EADDRINUSE`.
+    listener_setup: tokio::sync::Mutex<()>,
+    listeners: tokio::sync::Mutex<Vec<ListenerTask>>,
+    /// Set only after all configured SOCKS ports are bound and reachable.
+    /// Tunnel health alone is insufficient: it can be healthy while a proxy
+    /// listener has exited or could not bind.
+    listeners_ready: std::sync::atomic::AtomicBool,
+}
+
+struct ListenerTask {
+    port: i64,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for Instance {
@@ -124,6 +136,7 @@ impl Instance {
 
     pub fn is_running_now(&self) -> bool {
         self.status_now() == status::RUNNING
+            && self.listeners_ready.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn is_healthy(&self) -> bool {
@@ -138,6 +151,7 @@ impl Instance {
         // matters is "running and not demoted by the probe loop".
         let s = self.status_now();
         s == status::RUNNING
+            && self.listeners_ready.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn dedicated(&self) -> bool {
@@ -1000,7 +1014,9 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             cf_last_code: RwLock::new(0),
             // The outbound dial for this instance's SOCKS5 listeners.
             dial: RwLock::new(None),
+            listener_setup: tokio::sync::Mutex::new(()),
             listeners: tokio::sync::Mutex::new(Vec::new()),
+            listeners_ready: std::sync::atomic::AtomicBool::new(false),
         });
         self.instances.write().await.insert(idx, inst.clone());
         Ok(inst)
@@ -1281,81 +1297,107 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         // covers both the API-side probe and the SOCKS5 outbound.
         inst.tunnel.start(dial)?;
 
-        // Listeners are bound once per instance and resolve `dial` per
-        // connection, so a rebuild only swaps the tunnel underneath. Binding
-        // again here would hit `EADDRINUSE` on our own listener; when the list
-        // is empty this is the first attach and the ports are still free.
-        if !inst.listeners.lock().await.is_empty() {
-            return Ok(0);
-        }
+        self.ensure_instance_listeners(&inst).await
+    }
 
+    /// Repair any missing or exited SOCKS listener without disturbing the
+    /// healthy tunnel. Called by both attach and the health sweep.
+    async fn ensure_instance_listeners(&self, inst: &Arc<Instance>) -> Result<usize> {
+        let _setup = inst.listener_setup.lock().await;
+        let is_current = self
+            .instances
+            .read()
+            .await
+            .get(&inst.index)
+            .is_some_and(|current| Arc::ptr_eq(current, inst));
+        if !is_current {
+            return Err(PoolError::NotFound(inst.index));
+        }
+        let mut listeners = inst.listeners.lock().await;
+        listeners.retain_mut(|listener| !listener.task.is_finished());
         let mut opened = 0;
-        if let Err(e) = self.open_credential_listener(&inst).await {
-            tracing::warn!("warp-{} 账密端口 {} 监听失败: {}", idx, inst.port, e);
-        } else {
-            opened += 1;
-        }
-
-        let whitelist = self.whitelist().await;
-        if !whitelist.is_empty() {
-            if let Err(e) = self.open_whitelist_listener(&inst).await {
-                tracing::warn!("warp-{} 白名单端口 {} 监听失败: {}", idx, inst.whitelist_port, e);
-            } else {
-                opened += 1;
+        let mut failed = Vec::new();
+        if !listeners.iter().any(|l| l.port == inst.port) {
+            match self.open_listener(inst, inst.port, false, &mut listeners).await {
+                Ok(()) => opened += 1,
+                Err(e) => failed.push((inst.port, e)),
             }
         }
+
+        if !self.whitelist().await.is_empty() {
+            if !listeners.iter().any(|l| l.port == inst.whitelist_port) {
+                match self
+                    .open_listener(inst, inst.whitelist_port, true, &mut listeners)
+                    .await
+                {
+                    Ok(()) => opened += 1,
+                    Err(e) => failed.push((inst.whitelist_port, e)),
+                }
+            }
+        } else {
+            Self::close_listener_port(&mut listeners, inst.whitelist_port).await;
+        }
+        drop(listeners);
+
+        if !failed.is_empty() {
+            inst.listeners_ready
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            inst.set_status(status::UNHEALTHY).await;
+            for (port, error) in failed {
+                tracing::warn!(index = inst.index, port, error = %error, "SOCKS 监听器自动修复失败");
+            }
+            return Err(PoolError::InstanceError(
+                inst.index,
+                "SOCKS 监听器未能全部恢复".into(),
+            ));
+        }
+        inst.listeners_ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(opened)
     }
 
-    async fn open_credential_listener(&self, inst: &Arc<Instance>) -> std::io::Result<()> {
-        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", inst.port)).await?;
-        let server = Arc::new(wg_socks::Server {
-            listener,
-            require_auth: self.cfg.proxy_auth_enabled,
-            username: self.cfg.proxy_username.clone(),
-            password: self.cfg.proxy_password.clone(),
-            // Credential mode: no source-IP filter, so an empty shared list.
-            whitelist: Arc::new(std::sync::RwLock::new(Vec::new())),
-            // Resolved per connection, not captured once: a data-plane restart
-            // replaces `inst.dial`, and a listener holding the old dial would
-            // keep forwarding into a dead tunnel forever.
-            dial: Self::live_dial(inst),
-            dial_timeout: std::time::Duration::from_secs(20),
-            idle_timeout: std::time::Duration::from_secs(
-                self.cfg.socks_tcp_timeout_seconds.max(0) as u64,
-            ),
-            resolve: None,
-        });
-        let handle = tokio::spawn(async move {
-            let _ = wg_socks::serve(server).await;
-        });
-        inst.listeners.lock().await.push(handle);
-        Ok(())
+    async fn close_listener_port(listeners: &mut Vec<ListenerTask>, port: i64) {
+        let mut i = 0;
+        while i < listeners.len() {
+            if listeners[i].port != port {
+                i += 1;
+                continue;
+            }
+            let stale = listeners.remove(i);
+            stale.task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), stale.task).await;
+        }
     }
 
-    async fn open_whitelist_listener(&self, inst: &Arc<Instance>) -> std::io::Result<()> {
-        let listener =
-            tokio::net::TcpListener::bind(format!("0.0.0.0:{}", inst.whitelist_port)).await?;
+    async fn open_listener(
+        &self,
+        inst: &Arc<Instance>,
+        port: i64,
+        whitelist: bool,
+        listeners: &mut Vec<ListenerTask>,
+    ) -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
         let server = Arc::new(wg_socks::Server {
             listener,
-            // Whitelist mode: no credential, source IP decides.
-            require_auth: false,
-            username: String::new(),
-            password: String::new(),
-            // The pool-wide shared list, not a snapshot: this is what lets
-            // `/api/whitelist` take effect without rebinding anything.
-            whitelist: self.whitelist_nets(),
+            require_auth: !whitelist && self.cfg.proxy_auth_enabled,
+            username: if whitelist { String::new() } else { self.cfg.proxy_username.clone() },
+            password: if whitelist { String::new() } else { self.cfg.proxy_password.clone() },
+            whitelist: if whitelist {
+                self.whitelist_nets()
+            } else {
+                Arc::new(std::sync::RwLock::new(Vec::new()))
+            },
             dial: Self::live_dial(inst),
-            dial_timeout: std::time::Duration::from_secs(20),
-            idle_timeout: std::time::Duration::from_secs(
-                self.cfg.socks_tcp_timeout_seconds.max(0) as u64,
-            ),
+            dial_timeout: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(self.cfg.socks_tcp_timeout_seconds.max(0) as u64),
             resolve: None,
         });
         let handle = tokio::spawn(async move {
-            let _ = wg_socks::serve(server).await;
+            if let Err(e) = wg_socks::serve(server).await {
+                tracing::warn!(port, error = %e, "SOCKS 监听任务退出");
+            }
         });
-        inst.listeners.lock().await.push(handle);
+        listeners.push(ListenerTask { port, task: handle });
         Ok(())
     }
 
@@ -1390,15 +1432,18 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
 
     /// Abort an instance's SOCKS listeners, which releases its ports.
     async fn close_listeners(inst: &Instance) {
+        let _setup = inst.listener_setup.lock().await;
         let mut handles = inst.listeners.lock().await;
         let drained: Vec<_> = handles.drain(..).collect();
-        for h in &drained {
-            h.abort();
+        inst.listeners_ready
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for listener in &drained {
+            listener.task.abort();
         }
         // Same reason as `close_whitelist_listener`: abort is asynchronous, and
         // the caller is about to bind these ports again (stop/start, delete).
-        for h in drained {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        for listener in drained {
+            let _ = tokio::time::timeout(Duration::from_secs(2), listener.task).await;
         }
     }
 
@@ -1567,6 +1612,21 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             return true;
         }
 
+        // The tunnel probe does not traverse the public SOCKS listener. Repair
+        // the listener first so a healthy tunnel cannot mask a dead proxy port.
+        if self.ensure_instance_listeners(&inst).await.is_err() {
+            self.mark_probe_failed(&inst).await;
+            return false;
+        }
+
+        if !inst
+            .listeners_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.mark_probe_failed(&inst).await;
+            return false;
+        }
+
         let timeout =
             Duration::from_secs(self.cfg.health_probe_timeout_seconds.clamp(3, 30) as u64);
         let v6_url = self.cfg.ip_check_url_v6.trim().to_string();
@@ -1585,6 +1645,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                     m.status = status::RUNNING.to_string();
                 }
             }
+            inst.listeners_ready
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return true;
         }
 
@@ -1621,6 +1683,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                         m.status = status::RUNNING.to_string();
                     }
                 }
+                inst.listeners_ready
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return true;
             }
             self.mark_probe_failed(&inst).await;
@@ -1641,6 +1705,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                 m.status = status::RUNNING.to_string();
             }
         }
+        inst.listeners_ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -2819,8 +2885,12 @@ mod tests {
     }
 
     async fn pool_with(n: i64) -> (Manager, tempfile::TempDir) {
+        static TEST_BASE_PORT: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(30_000);
         let tmp = tempfile::tempdir().unwrap();
-        let m = Manager::new(cfg(), tmp.path().to_path_buf());
+        let mut c = (*cfg()).clone();
+        c.base_port = TEST_BASE_PORT.fetch_add(20, std::sync::atomic::Ordering::Relaxed);
+        let m = Manager::new(Arc::new(c), tmp.path().to_path_buf());
         for i in 0..n {
             // Persist the account first, so a later `start_existing` (the warm
             // path used by `start_instance`) can find it.
@@ -2832,6 +2902,13 @@ mod tests {
             m.start_with_config(i, fake_usque(i), false)
                 .await
                 .unwrap();
+            // These unit tests exercise scheduling/state without opening OS
+            // sockets; real listener behavior is covered by the recovery test.
+            m.get(i)
+                .await
+                .unwrap()
+                .listeners_ready
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         (m, tmp)
     }
@@ -3128,9 +3205,12 @@ mod tests {
 
     #[tokio::test]
     async fn port_arithmetic_uses_config() {
-        let (m, _t) = pool_with(2).await;
-        let a = m.get(0).await.unwrap();
-        let b = m.get(1).await.unwrap();
+        let mut c = (*cfg()).clone();
+        c.base_port = 10010;
+        let tmp = tempfile::tempdir().unwrap();
+        let m = Manager::new(Arc::new(c), tmp.path().to_path_buf());
+        let a = m.start_with_config(0, fake_usque(0), false).await.unwrap();
+        let b = m.start_with_config(1, fake_usque(1), false).await.unwrap();
         assert_eq!(a.port, 10010);
         assert_eq!(a.whitelist_port, 11010);
         assert_eq!(b.port, 10011);
@@ -3983,24 +4063,62 @@ mod tests {
             src.contains("fn live_dial"),
             "listeners need a per-connection dial lookup"
         );
-        for f in [
-            "async fn open_credential_listener",
-            "async fn open_whitelist_listener",
-        ] {
-            let body = src
-                .split(f)
-                .nth(1)
-                .and_then(|s| s.split("\n    }").next())
-                .unwrap_or_default();
-            assert!(
-                body.contains("live_dial"),
-                "{f} must use live_dial, not a captured dial"
-            );
-            assert!(
-                !body.contains("dial_now().unwrap_or_else(stub_dial)"),
-                "{f} must not capture the dial once at bind time"
-            );
-        }
+        let body = src
+            .split("async fn open_listener(")
+            .nth(1)
+            .and_then(|s| s.split("    /// Build a SOCKS dial").next())
+            .unwrap_or_default();
+        assert!(body.contains("Self::live_dial(inst)"));
+        assert!(!body.contains("dial_now().unwrap_or_else(stub_dial)"));
+    }
+
+    #[tokio::test]
+    async fn probe_rebinds_a_listener_task_that_exited() {
+        let (m, _tmp) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+        // Bind the actual public port, then simulate a listener task dying.
+        let port = inst.port;
+        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+            .await
+            .unwrap();
+        drop(listener);
+        let task = tokio::spawn(async {});
+        // Give the spawned task a chance to run to completion before checking
+        // `is_finished`; otherwise the repair path still sees a live handle.
+        tokio::task::yield_now().await;
+        inst.listeners.lock().await.push(ListenerTask { port, task });
+        inst.listeners_ready
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Disabled IP probes make probe_one a fast health sweep. It must notice
+        // the exited task and rebind the public port before marking healthy.
+        let mut c = (*m.cfg).clone();
+        c.ip_check_url.clear();
+        c.ip_check_url_v6.clear();
+        // The Manager's config is immutable, so exercise the same repair entry
+        // point directly here; the health loop calls it before tunnel probes.
+        assert_eq!(m.ensure_instance_listeners(&inst).await.unwrap(), 1);
+        assert!(inst.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn listener_bind_conflict_marks_instance_unhealthy() {
+        let (m, _tmp) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+        let blocker = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", inst.port))
+            .await
+            .unwrap();
+        assert!(m.ensure_instance_listeners(&inst).await.is_err());
+        assert!(!inst.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(inst.status_now(), status::UNHEALTHY);
+        drop(blocker);
+        // The periodic pass retries and repairs once the conflicting socket is
+        // gone, instead of swallowing EADDRINUSE and keeping a green status.
+        assert!(m.ensure_instance_listeners(&inst).await.is_ok());
+        assert!(inst.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
     }
     /// `resident_count` is a ceiling: boot must not start more than that many
     /// instances even when the directory holds more.
