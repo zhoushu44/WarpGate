@@ -86,9 +86,8 @@ pub struct Instance {
     /// socket). Aborting these on stop/delete is what actually frees the port —
     /// dropping the `Instance` alone never did, so a stopped instance kept
     /// accepting TCP with no tunnel behind it.
-    /// Serializes setup/teardown so a concurrent repair cannot race a bind and
-    /// mistake its own socket for an external `EADDRINUSE`.
-    listener_setup: tokio::sync::Mutex<()>,
+    /// Also serializes setup/teardown, so a concurrent repair cannot race a
+    /// bind and mistake its own socket for an external `EADDRINUSE`.
     listeners: tokio::sync::Mutex<Vec<ListenerTask>>,
     /// Set only after all configured SOCKS ports are bound and reachable.
     /// Tunnel health alone is insufficient: it can be healthy while a proxy
@@ -414,6 +413,14 @@ impl Manager {
         match self.live_whitelist.read().await.as_ref() {
             Some(v) => v.clone(),
             None => self.cfg.ip_whitelist.clone(),
+        }
+    }
+
+    /// Whether whitelist mode is active, without cloning the entries.
+    async fn whitelist_enabled(&self) -> bool {
+        match self.live_whitelist.read().await.as_ref() {
+            Some(v) => !v.is_empty(),
+            None => !self.cfg.ip_whitelist.is_empty(),
         }
     }
 
@@ -1014,7 +1021,6 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             cf_last_code: RwLock::new(0),
             // The outbound dial for this instance's SOCKS5 listeners.
             dial: RwLock::new(None),
-            listener_setup: tokio::sync::Mutex::new(()),
             listeners: tokio::sync::Mutex::new(Vec::new()),
             listeners_ready: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1303,7 +1309,23 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     /// Repair any missing or exited SOCKS listener without disturbing the
     /// healthy tunnel. Called by both attach and the health sweep.
     async fn ensure_instance_listeners(&self, inst: &Arc<Instance>) -> Result<usize> {
-        let _setup = inst.listener_setup.lock().await;
+        let mut listeners = inst.listeners.lock().await;
+        listeners.retain_mut(|listener| !listener.task.is_finished());
+        let whitelist_on = self.whitelist_enabled().await;
+        let has_credential = listeners.iter().any(|l| l.port == inst.port);
+        let has_whitelist = listeners.iter().any(|l| l.port == inst.whitelist_port);
+        if has_credential && has_whitelist == whitelist_on {
+            // Steady-state probes only take this per-instance lock and read
+            // the task atomics. No global pool lock, whitelist clone, bind or
+            // status write is needed while every expected listener is alive.
+            inst.listeners_ready
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(0);
+        }
+        // Only the slow repair path needs to confirm that this Arc is still
+        // the instance registered in the pool. A healthy fast path changes no
+        // sockets; if stop/delete raced it, close_listeners still owns the
+        // same lock and clears both the tasks and listeners_ready afterwards.
         let is_current = self
             .instances
             .read()
@@ -1313,19 +1335,17 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
         if !is_current {
             return Err(PoolError::NotFound(inst.index));
         }
-        let mut listeners = inst.listeners.lock().await;
-        listeners.retain_mut(|listener| !listener.task.is_finished());
         let mut opened = 0;
         let mut failed = Vec::new();
-        if !listeners.iter().any(|l| l.port == inst.port) {
+        if !has_credential {
             match self.open_listener(inst, inst.port, false, &mut listeners).await {
                 Ok(()) => opened += 1,
                 Err(e) => failed.push((inst.port, e)),
             }
         }
 
-        if !self.whitelist().await.is_empty() {
-            if !listeners.iter().any(|l| l.port == inst.whitelist_port) {
+        if whitelist_on {
+            if !has_whitelist {
                 match self
                     .open_listener(inst, inst.whitelist_port, true, &mut listeners)
                     .await
@@ -1432,7 +1452,6 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
 
     /// Abort an instance's SOCKS listeners, which releases its ports.
     async fn close_listeners(inst: &Instance) {
-        let _setup = inst.listener_setup.lock().await;
         let mut handles = inst.listeners.lock().await;
         let drained: Vec<_> = handles.drain(..).collect();
         inst.listeners_ready
@@ -4119,6 +4138,58 @@ mod tests {
         // gone, instead of swallowing EADDRINUSE and keeping a green status.
         assert!(m.ensure_instance_listeners(&inst).await.is_ok());
         assert!(inst.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn healthy_listeners_are_not_rebound_on_every_probe() {
+        let (m, _tmp) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+        assert_eq!(m.ensure_instance_listeners(&inst).await.unwrap(), 1);
+        let before: Vec<_> = inst
+            .listeners
+            .lock()
+            .await
+            .iter()
+            .map(|l| l.task.id())
+            .collect();
+        assert_eq!(before.len(), 1);
+
+        // A healthy task must be kept as-is: no rebind, no new task, no
+        // EADDRINUSE attempt against our own socket. This is the hot path
+        // exercised by every periodic probe.
+        assert_eq!(m.ensure_instance_listeners(&inst).await.unwrap(), 0);
+        let after: Vec<_> = inst
+            .listeners
+            .lock()
+            .await
+            .iter()
+            .map(|l| l.task.id())
+            .collect();
+        assert_eq!(before, after, "live listener task was replaced");
+        assert!(inst.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(tokio::net::TcpStream::connect(format!("127.0.0.1:{}", inst.port))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn stopped_instance_is_not_reopened_by_a_stale_repair_call() {
+        let (m, _tmp) = pool_with(1).await;
+        let inst = m.get(0).await.unwrap();
+        assert_eq!(m.ensure_instance_listeners(&inst).await.unwrap(), 1);
+        let port = inst.port;
+        let stale = inst.clone();
+        m.stop_instance(0).await.unwrap();
+
+        // stop drained the tasks, so a racing/stale probe takes the repair
+        // path. The registry check must refuse to bind a port for an instance
+        // that no longer exists.
+        assert!(m.ensure_instance_listeners(&stale).await.is_err());
+        assert!(!stale.listeners_ready.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(stale.listeners.lock().await.is_empty());
+        assert!(tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .is_err());
     }
     /// `resident_count` is a ceiling: boot must not start more than that many
     /// instances even when the directory holds more.
